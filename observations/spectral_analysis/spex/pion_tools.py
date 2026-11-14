@@ -333,21 +333,31 @@ def _set_threads(n):
         os.environ[var] = str(n)
 
 
-def _worker_init(setup, run_dir, omp_threads):
+def _worker_init(setup, run_dir, omp_threads, nice):
     #pyspex is imported here, after the thread variables are set, and never in the parent process
     _set_threads(omp_threads)
+    if nice:
+        os.nice(nice)
     #SPEX writes scratch files (*.dum) in the working directory
     scratch = os.path.join(run_dir, 'scratch', str(os.getpid()))
     os.makedirs(scratch, exist_ok=True)
     os.chdir(scratch)
+    #the pyspex module and the SPEX library loaded must belong to the SPEX installation of the setup
+    #($SPEX90 when the setup was made), otherwise two versions are mixed. Checked before the session
+    #starts (a library reading the data of another version stops the process). The library is checked
+    #too: LD_LIBRARY_PATH takes precedence over the library path built into pyspex
+    import pyspex
+    from pyspex import pyspex_f2py  #loads libspexapi.so
+    root = os.path.realpath(setup['spex_root']) + os.sep
+    with open('/proc/self/maps') as f:
+        libs = {line.split()[-1] for line in f if line.rstrip().endswith('libspexapi.so')}
+    if not os.path.realpath(pyspex.__file__).startswith(root) or \
+            not libs or any(not os.path.realpath(lib).startswith(root) for lib in libs):
+        raise RuntimeError('pyspex imported from %s and SPEX library %s, but the setup is for %s: set '
+                           'SPEX90, PYTHONPATH and LD_LIBRARY_PATH to the same SPEX'
+                           % (pyspex.__file__, sorted(libs), setup['spex_root']))
     #relative path: the absolute one can exceed the SPEX file-name length limit
     s = spex_session(setup, os.path.join('..', '..', 'sed_spex.txt'))
-    #the pyspex found on the path must belong to the SPEX installation of the setup ($SPEX90 when the
-    #setup was made), otherwise two versions are mixed
-    import pyspex
-    if not os.path.realpath(pyspex.__file__).startswith(os.path.realpath(setup['spex_root']) + os.sep):
-        raise RuntimeError('pyspex imported from %s, but the setup is for %s: set PYTHONPATH and '
-                           'LD_LIBRARY_PATH to the same SPEX' % (pyspex.__file__, setup['spex_root']))
     #also set at run time, in case the parent had already loaded OpenBLAS before the fork (the
     #environment variable is only read when the library starts)
     try:
@@ -387,7 +397,7 @@ def _worker_point(idx):
     return idx, time.time() - t0
 
 
-def compute_pion_grid(setup, run_dir, points=None, n_workers=20, omp_threads=1):
+def compute_pion_grid(setup, run_dir, points=None, n_workers=20, omp_threads=1, nice=0):
     """Compute the abs/emit spectra of a pion grid into run_dir, skipping the points already done.
 
     setup        from make_setup
@@ -397,6 +407,7 @@ def compute_pion_grid(setup, run_dir, points=None, n_workers=20, omp_threads=1):
     omp_threads  OpenMP and OpenBLAS threads per SPEX session (SPEX help: 4 is usually the fastest
                  for folding and matrix operations; n_workers x omp_threads should not exceed the
                  physical cores). One pion point: 19 s with 1 thread, 22 s with 24 OpenBLAS threads.
+    nice         priority decrease of the workers (os.nice), e.g. 10 to keep the desktop responsive
 
     Adapted from R. Tomaru's make_pion_mtable.py (main): the static chunks become one task per point
     on a pool whose workers keep their session. The SPEX multiprocessing guide restarts a process per
@@ -420,7 +431,7 @@ def compute_pion_grid(setup, run_dir, points=None, n_workers=20, omp_threads=1):
     n_workers = min(n_workers, len(todo))
     t0 = time.time()
     ex = ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context('fork'),
-                             initializer=_worker_init, initargs=(setup, run_dir, omp_threads))
+                             initializer=_worker_init, initargs=(setup, run_dir, omp_threads, nice))
     try:
         futures = [ex.submit(_worker_point, p) for p in todo]
         for n_done, f in enumerate(as_completed(futures), 1):
@@ -520,6 +531,68 @@ def _history_lines(setup, kind):
         lines.append('emission (fcov 0, omeg %.4g) in photons per bin per erg/s of input over '
                      '%g-%g keV' % (setup['omeg_emit'], *setup['emit_band_keV']))
     return lines
+
+
+def reduce_table_energies(path, out_path, band_keV=(1.5, 12.), n_outside=(32, 32), chunk=500,
+                          overwrite=False):
+    """Smaller copy of an XSPEC table: full energy resolution inside band_keV, the bins below and
+    above merged into n_outside (below, above) coarse bins of about equal log width (whole original
+    bins, so the edges are original edges). The table keeps its full energy range, so XSPEC never
+    evaluates it outside its grid (the response redistributes some flux from outside the fitted band).
+
+    Merged values: bin-width-weighted mean for multiplicative tables (the value of a bin is a
+    transmission factor), sum for additive tables (photons per bin). Parameters, primary header and
+    HISTORY are copied, with an extra HISTORY card. The SPECTRA rows are read chunk rows at a time.
+    """
+    if os.path.realpath(out_path) == os.path.realpath(path):
+        raise ValueError('out_path is the input table')
+
+    def table_header(header):
+        #header of a rewritten binary table, without the keywords describing the old columns and size
+        header = header.copy()
+        for key in [k for k in header if k.startswith(('TFORM', 'TDIM', 'NAXIS', 'TTYPE', 'TUNIT'))]:
+            del header[key]
+        return header
+
+    with fits.open(path, memmap=True) as h:
+        additive = bool(h[0].header['ADDMODEL'])
+        e = h['ENERGIES'].data
+        lo, hi = np.array(e['ENERG_LO'], dtype=float), np.array(e['ENERG_HI'], dtype=float)
+        i0 = int(np.searchsorted(lo, band_keV[0], side='right')) - 1
+        i1 = int(np.searchsorted(hi, band_keV[1], side='left')) + 1
+        #group start indices: n coarse groups below, every bin of the band, n coarse groups above
+        below = np.unique(np.linspace(0, i0, n_outside[0] + 1).astype(int)[:-1])
+        above = np.unique(np.linspace(i1, len(lo), n_outside[1] + 1).astype(int)[:-1])
+        starts = np.concatenate([below, np.arange(i0, i1), above])
+        ends = np.append(starts[1:], len(lo))
+        new_lo, new_hi = lo[starts], hi[ends - 1]
+        width = hi - lo
+        w_sum = np.add.reduceat(width, starts)
+        n_rows = h['SPECTRA'].header['NAXIS2']
+        spec = np.empty((n_rows, len(starts)), dtype=np.float32)
+        data = h['SPECTRA'].data
+        for a in range(0, n_rows, chunk):
+            rows = np.array(data['INTPSPEC'][a:a + chunk], dtype=float)
+            if additive:
+                spec[a:a + chunk] = np.add.reduceat(rows, starts, axis=1)
+            else:
+                spec[a:a + chunk] = np.add.reduceat(rows * width, starts, axis=1) / w_sum
+        parmval = np.array(data['PARMVAL'])
+        primary = fits.PrimaryHDU(h[0].data, h[0].header.copy())
+        primary.header.add_history('energy bins reduced by pion_tools.reduce_table_energies: full resolution '
+                                   'in %g-%g keV, %d+%d coarse bins outside, %s; from %s'
+                                   % (band_keV[0], band_keV[1], len(below), len(above),
+                                      'sum' if additive else 'width-weighted mean', os.path.basename(path)))
+        par_hdu = fits.BinTableHDU(h['PARAMETERS'].data.copy(), h['PARAMETERS'].header.copy())
+        e_hdu = fits.BinTableHDU.from_columns(
+            [fits.Column(name='ENERG_LO', format='E', array=new_lo),
+             fits.Column(name='ENERG_HI', format='E', array=new_hi)], header=table_header(h['ENERGIES'].header))
+        sp_hdu = fits.BinTableHDU.from_columns(
+            [fits.Column(name='PARMVAL', format='%dE' % parmval.shape[1], array=parmval),
+             fits.Column(name='INTPSPEC', format='%dE' % len(starts), array=spec)],
+            header=table_header(h['SPECTRA'].header))
+    fits.HDUList([primary, par_hdu, e_hdu, sp_hdu]).writeto(out_path, overwrite=overwrite)
+    return out_path
 
 
 def read_table_params(path):

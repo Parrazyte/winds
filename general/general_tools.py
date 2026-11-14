@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
+Assisted by Claude Code, model Opus 5.5 (claude-opus-5-5), 2026-11-06.
 Created on Wed Mar 29 15:59:26 2023
 
 @author: parrama
@@ -880,7 +881,8 @@ def combo_legend(ax):
     #taken from https://andrewpwheeler.com/2022/09/16/legends-in-python/
     handler, labeler = ax.get_legend_handles_labels()
     hd = []
-    labli = list(set(labeler))
+    #unique labels in the order of first appearance (set() gave a random order between sessions)
+    labli = list(dict.fromkeys(labeler))
 
     for lab in labli:
         comb = [h for h, l in zip(handler, labeler) if l == lab]

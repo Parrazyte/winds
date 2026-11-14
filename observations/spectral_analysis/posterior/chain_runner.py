@@ -1,6 +1,7 @@
 """
 Created by Claude Code, model Opus 5.5 (claude-opus-5-5), 2026-10-22.
 Assisted by Claude Code, model Sonnet 5.5 (claude-sonnet-5-5), 2026-10-22/23: cwd handling, jeffreys check, continue_chain().
+Assisted by Claude Code, model Opus 5.5 (claude-opus-5-5), 2026-11-06: repair_interrupted_append().
 Design specification: docs/chain_runner_spec.md (written with Claude Opus 5.5 in claude.ai).
 Reviewed and maintained by Maxime.
 
@@ -133,6 +134,7 @@ import sys
 import time
 
 import numpy as np
+from astropy.io import fits
 
 import xspec
 from xspec import AllChains, AllData, AllModels, Fit, Xset
@@ -141,7 +143,7 @@ from xspec import _pyXspec
 #flat import of the sibling module, as elsewhere in the repo
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from chain_diagnostics import (arviz_crosscheck, assess_chain, check_length_from_pilot,
-                               read_chain, walker_acceptance)
+                               parse_column_name, read_chain, walker_acceptance)
 
 #number of hyperparameters per bayes prior family (bayes command entry, XSPEC 13.0.1 manual)
 PRIOR_NARGS = {'cons': 0, 'exp': 1, 'jeffreys': 0, 'gauss': 2, 'lognormal': 2, 'gamma': 2,
@@ -990,8 +992,8 @@ def continue_chain(chain_file, steps_per_walker, priors, seed=None, n_parallel=N
     the chain to the file as it runs, so an interrupted or crashed append keeps the rows written so far;
     the sidecar is only rewritten after a complete, checked append, so it always describes the last
     good state. A crashed append k leaves <stem>_cont<k>.log and the backup: the function refuses to
-    start again until these are moved (copy the backup over the chain file to redo that append, or
-    keep the partial file after checking it with chain_diagnostics.read_chain).
+    start again until these are moved (copy the backup over the chain file to redo that append), or
+    repair_interrupted_append() keeps the partial file after checking it.
 
     seed: a new seed for every append (None draws one); recorded. n_parallel: Xset.parallel.walkers.
     Diagnostics are recomputed on the whole file and the sidecar gets a "continuations" list.
@@ -1196,3 +1198,221 @@ def continue_chain(chain_file, steps_per_walker, priors, seed=None, n_parallel=N
             Xset.closeLog()
 
     return sidecar
+
+
+def _chain_layout(path):
+    '''
+    Byte layout of the CHAIN extension of a chain file, from its header only (the declared NAXIS2 may
+    not match the rows actually written after an interrupted append). Raises if the table is not the
+    run_chain layout: one 8-byte real column per parameter, then FIT_STATISTIC, no heap.
+    '''
+
+    with fits.open(path, memmap=True) as hdul:
+        i_chain = hdul.index_of('CHAIN')
+        header = hdul[i_chain].header
+        info = hdul.fileinfo(i_chain)
+    n_cols = header['TFIELDS']
+    names = [header['TTYPE%d' % i].strip() for i in range(1, n_cols + 1)]
+    forms = [header['TFORM%d' % i].strip().lstrip('1') for i in range(1, n_cols + 1)]
+    if forms != ['D'] * n_cols or header['NAXIS1'] != 8 * n_cols or names[-1] != 'FIT_STATISTIC' \
+            or header.get('PCOUNT', 0) != 0:
+        raise ValueError('%s: unexpected CHAIN table layout (columns %s, formats %s)' % (path, names, forms))
+    return {'header_start': info['hdrLoc'], 'data_start': info['datLoc'], 'naxis2': header['NAXIS2'],
+            'row_bytes': header['NAXIS1'], 'names': names, 'n_walkers': header.get('NWALKERS'),
+            'history': [str(elem) for elem in header.get('HISTORY', [])]}
+
+
+def _append_start_time(history, n_rows_before):
+    '''
+    Start time (POSIX seconds) of the append made to a chain of n_rows_before rows, from the HISTORY cards
+    XSPEC writes at each append: "Appended to XSPEC chain after line <n>", then the UTC time
+    (YYYY-MM-DDThh:mm:ss). None if not found.
+    '''
+
+    marker = 'Appended to XSPEC chain after line %d' % n_rows_before
+    for i, card in enumerate(history[:-1]):
+        if card.strip() == marker:
+            try:
+                return datetime.datetime.fromisoformat(history[i + 1].strip()).replace(
+                    tzinfo=datetime.timezone.utc).timestamp()
+            except ValueError:
+                return None
+    return None
+
+
+def repair_interrupted_append(chain_file, seed, n_parallel=None, note='', apply=False):
+    '''
+    Makes a gw chain usable again after an append by continue_chain that did not finish (console killed,
+    stopped by hand, system shutdown, crash), so that continue_chain can append to it again. Such an
+    append leaves the rows written so far in the file, with NAXIS2 counting a partial step (and one more
+    row written than declared), and leaves <stem>_cont<k>.log and <file>.bak_cont<k>, which make the next
+    continue_chain refuse to start. Needs no XSPEC session.
+
+    Checks first (raises on failure, nothing is written):
+        -the rows before the append are bit-identical to the backup <file>.bak_cont<k>, and the backup
+         holds the number of steps recorded in the sidecar
+        -the appended rows are finite, never all zero, and inside the hard limits of the sidecar
+        -the first appended step continues from the last rows of the backup: the fraction of walkers whose
+         row is unchanged at the junction must be above half the fraction over the last 20000 steps
+         before it (a restart from a fresh random cloud gives about 0)
+    apply=True then:
+        -copies the untrimmed file to <file>.interrupted_cont<k> and the sidecar to <stem>.json.pre_cont<k>_record
+        -keeps the whole steps among the declared rows, rewrites NAXIS2 in place (same width), zeroes the
+         padding up to the next 2880-byte block and truncates the file there
+        -adds the continuations entry k with status 'interrupted' and sets settings.steps_per_walker_total.
+         The log and the backup stay where they are: continue_chain then starts continuation k+1
+    Also works when XSPEC stopped the append itself (e.g. a worker killed by the out-of-memory killer:
+    "Error occurred while calculating statistic from random walkers"): the file then already ends on a
+    whole step and only the sidecar entry is added.
+    Start time: the HISTORY cards XSPEC writes in the chain header at each append (the log modification
+    time if absent); stop time: the modification time of the chain file. They give the speed per
+    walker-step, in the note of the entry.
+    seed and n_parallel are those of the interrupted append (no file stores them): they are recorded as
+    given, n_parallel None = unknown. note: free text added to the note of the entry.
+    Returns a dict with the check results.
+    '''
+
+    chain_file = os.path.abspath(chain_file)
+    stem = chain_file[:-5] if chain_file.endswith('.fits') else chain_file
+    sidecar_path = stem + '.json'
+    with open(sidecar_path) as f:
+        sidecar = json.load(f)
+    k = len(sidecar.get('continuations', [])) + 1
+    log_path = '%s_cont%d.log' % (stem, k)
+    backup_path = '%s.bak_cont%d' % (chain_file, k)
+    untrimmed_path = '%s.interrupted_cont%d' % (chain_file, k)
+    record_path = '%s.pre_cont%d_record' % (sidecar_path, k)
+    for path in (log_path, backup_path):
+        if not os.path.isfile(path):
+            raise FileNotFoundError('%s is missing: continuation %d was not started (or was already repaired),'
+                                    ' nothing to repair' % (path, k))
+    for path in (untrimmed_path, record_path):
+        if os.path.exists(path):
+            raise FileExistsError('%s already exists' % path)
+
+    # 1. layout: same columns as the backup, the backup is the state recorded in the sidecar
+    walkers = int(sidecar['settings']['walkers'])
+    lay, lay_bak = _chain_layout(chain_file), _chain_layout(backup_path)
+    if lay['names'] != lay_bak['names'] or lay['n_walkers'] != walkers or lay_bak['n_walkers'] != walkers:
+        raise ValueError('%s and its backup %s differ in columns or walkers' % (chain_file, backup_path))
+    row_bytes = lay['row_bytes']
+    n_cols = row_bytes // 8
+    n_par = n_cols - 1
+    n_old = lay_bak['naxis2']
+    if n_old != walkers * int(sidecar['settings']['steps_per_walker_total']):
+        raise ValueError('the backup holds %d rows, the sidecar records %d steps of %d walkers'
+                         % (n_old, sidecar['settings']['steps_per_walker_total'], walkers))
+    n_written = (os.path.getsize(chain_file) - lay['data_start']) // row_bytes
+    n_keep = walkers * (min(lay['naxis2'], n_written) // walkers)
+    added = (n_keep - n_old) // walkers
+    if added < 1:
+        raise ValueError('no whole step was appended (%d rows written, %d before the append): copy the backup'
+                         ' over the chain file and move %s away instead' % (n_written, n_old, log_path))
+
+    # 2. rows before the append, compared with the backup by blocks
+    block = row_bytes * walkers * 20000
+    with open(chain_file, 'rb') as f, open(backup_path, 'rb') as b:
+        f.seek(lay['data_start'])
+        b.seek(lay_bak['data_start'])
+        left = n_old * row_bytes
+        while left:
+            n = min(block, left)
+            if f.read(n) != b.read(n):
+                raise ValueError('the rows before the append differ from the backup %s' % backup_path)
+            left -= n
+
+    # 3. appended rows, and the last steps before them (step-major rows: (step, walker, column))
+    def read_rows(first, n):
+        with open(chain_file, 'rb') as f:
+            f.seek(lay['data_start'] + first * row_bytes)
+            return np.frombuffer(f.read(n * row_bytes), dtype='>f8').reshape(n, n_cols)
+
+    n_tail = walkers * min(n_old // walkers, 20000)
+    tail = read_rows(n_old - n_tail, n_tail)
+    new = read_rows(n_old, n_keep - n_old)
+    if not np.all(np.isfinite(new)):
+        raise ValueError('non-finite values in the appended rows')
+    if np.any(np.all(new == 0, axis=1)):
+        raise ValueError('rows of zeros in the appended part')
+    recorded = {str(row['key']): row for row in sidecar['parameters']}
+    for j, name in enumerate(lay['names'][:-1]):
+        rec = recorded[str(parse_column_name(name))]
+        if new[:, j].min() < rec['hard_min'] or new[:, j].max() > rec['hard_max']:
+            raise ValueError('%s: appended values outside the hard limits [%g, %g]'
+                             % (name, rec['hard_min'], rec['hard_max']))
+    tail_s = tail[:, :n_par].reshape(-1, walkers, n_par)
+    new_s = new[:, :n_par].reshape(-1, walkers, n_par)
+    unchanged_before = np.all(tail_s[1:] == tail_s[:-1], axis=2).mean()
+    unchanged_junction = np.all(new_s[0] == tail_s[-1], axis=1).mean()
+    if not unchanged_junction > 0.5 * unchanged_before > 0:
+        raise ValueError('the appended steps do not continue from the last rows: unchanged walkers %.2f at the'
+                         ' junction, %.2f before' % (unchanged_junction, unchanged_before))
+
+    #start: the HISTORY card of this append (the log time is the stop time when XSPEC itself reports the error)
+    t_start, t_stop = _append_start_time(lay['history'], n_old), os.path.getmtime(chain_file)
+    start_from = 'chain HISTORY'
+    if t_start is None:
+        t_start, start_from = os.path.getmtime(log_path), 'log file time'
+    report = {'continuation': k, 'rows_declared': lay['naxis2'], 'rows_written': n_written, 'rows_kept': n_keep,
+              'steps_per_walker_before': n_old // walkers, 'steps_per_walker_added': added,
+              'steps_per_walker_after': n_keep // walkers,
+              'unchanged_before': unchanged_before, 'unchanged_junction': unchanged_junction,
+              'median_statistic_before': float(np.median(tail[:, -1])),
+              'median_statistic_appended': float(np.median(new[:, -1])),
+              'start': datetime.datetime.fromtimestamp(t_start).isoformat(timespec='seconds'),
+              'stop': datetime.datetime.fromtimestamp(t_stop).isoformat(timespec='seconds'),
+              'seconds_per_walker_step': (t_stop - t_start) / (added * walkers)}
+    print('continuation %d (%s - %s): %d steps per walker appended, %d -> %d; rows declared %d, written %d, kept %d'
+          % (k, report['start'], report['stop'], added, n_old // walkers, n_keep // walkers, lay['naxis2'],
+             n_written, n_keep))
+    print('checks OK: rows before the append = backup, appended rows finite and in the hard limits, unchanged'
+          ' walkers %.2f at the junction vs %.2f before; median statistic %.2f before, %.2f appended;'
+          ' about %.4f s per walker-step' % (unchanged_junction, unchanged_before,
+                                             report['median_statistic_before'],
+                                             report['median_statistic_appended'],
+                                             report['seconds_per_walker_step']))
+    if not apply:
+        return report
+
+    # 4. untrimmed copy, NAXIS2 (value right-justified in columns 11-30 of the card), padding, truncation
+    shutil.copy2(chain_file, untrimmed_path)
+    shutil.copy2(sidecar_path, record_path)
+    end = lay['data_start'] + n_keep * row_bytes
+    block_end = -(-end // 2880) * 2880
+    with open(chain_file, 'r+b') as f:
+        f.seek(lay['header_start'])
+        head = f.read(lay['data_start'] - lay['header_start'])
+        cards = [i for i in range(0, len(head), 80) if head[i:i + 10] == b'NAXIS2  = ']
+        if len(cards) != 1:
+            raise RuntimeError('NAXIS2 card not found once in the CHAIN header (file untouched)')
+        f.seek(lay['header_start'] + cards[0] + 10)
+        f.write(('%20d' % n_keep).encode())
+        f.seek(end)
+        f.write(b'\0' * (block_end - end))
+        f.truncate(block_end)
+    lay_after = _chain_layout(chain_file)
+    if lay_after['naxis2'] != n_keep or os.path.getsize(chain_file) != block_end \
+            or not np.array_equal(read_rows(n_keep - 1, 1)[0], new[-1]):
+        raise RuntimeError('the trimmed file is not as expected: restore it from %s' % untrimmed_path)
+    print('trimmed: NAXIS2 %d -> %d, %d padding bytes zeroed, file truncated at %d bytes; untrimmed copy %s'
+          % (lay['naxis2'], n_keep, block_end - end, block_end, untrimmed_path))
+
+    # 5. sidecar
+    sidecar.setdefault('continuations', []).append({
+        'index': k, 'date': report['start'], 'seed': seed, 'n_parallel': n_parallel,
+        'steps_per_walker_added': added, 'steps_per_walker_before': n_old // walkers,
+        'steps_per_walker_after': n_keep // walkers, 'seconds': round(t_stop - t_start),
+        'log': log_path, 'backup': backup_path, 'status': 'interrupted', 'untrimmed_file': untrimmed_path,
+        'note': ('append stopped before its end (last row written %s); trimmed by repair_interrupted_append from'
+                 ' %d declared rows (%d written) to %d = %d x %d: rows before the append bit-identical to the'
+                 ' backup, appended rows finite and in the hard limits, unchanged walkers %.2f at the junction'
+                 ' vs %.2f before; about %.4f s per walker-step (start from the %s, stop = chain file time). %s'
+                 % (report['stop'], lay['naxis2'], n_written, n_keep, walkers, n_keep // walkers,
+                    unchanged_junction, unchanged_before, report['seconds_per_walker_step'], start_from,
+                    note)).strip()})
+    sidecar['settings']['steps_per_walker_total'] = n_keep // walkers
+    sidecar['status'] = 'interrupted'
+    _write_json(sidecar_path, sidecar)
+    print('sidecar: continuation %d recorded as interrupted, %d steps per walker in total (copy before: %s)'
+          % (k, n_keep // walkers, record_path))
+    return report

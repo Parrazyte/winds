@@ -1,5 +1,6 @@
 """
 Created by Claude Code, model Opus 5.5 (claude-opus-5-5), 2026-10-22.
+Assisted by Claude Code, model Opus 5.5 (claude-opus-5-5), 2026-11-06/14: mode_weight_check(), read_chain(step_slice).
 Design specification: docs/chain_runner_spec.md (written with Claude Opus 5.5 in claude.ai).
 Reviewed and maintained by Maxime.
 
@@ -74,9 +75,14 @@ def parse_column_name(col_name):
     raise ValueError('Unexpected chain column name: ' + col_name)
 
 
-def read_chain(path):
+def read_chain(path, step_slice=None):
     '''
     Reads an XSPEC chain FITS file into walker-separated arrays.
+
+    step_slice: None (every row), or a slice of steps per walker (GoodmanWeare chains only, e.g.
+                slice(discard, None, thin)): only the rows of these steps are read from the memory-mapped
+                file. Same result as samples[:, step_slice] after a full read, without holding the whole
+                chain in memory (the fine MAXI J1543 chain is 49M rows, about 7 GB once read)
 
     Returns a dict with:
         samples:    array of shape (n_chains, n_steps, n_params)
@@ -90,11 +96,22 @@ def read_chain(path):
         n_walkers:  NWALKERS header value (None if absent)
     '''
 
-    with fits.open(path) as hdul:
+    with fits.open(path, memmap=True) as hdul:
         chain_hdu = hdul['CHAIN']
         header = chain_hdu.header
         data = chain_hdu.data
         cols = data.columns.names
+
+        if step_slice is not None:
+            n_walk_hdr = header.get('NWALKERS', None)
+            if str(header.get('CHAINTYP', '')).strip() != 'GoodmanWeare' or not n_walk_hdr:
+                raise ValueError('%s: step_slice needs a GoodmanWeare chain with NWALKERS' % path)
+            n_walk_hdr = int(n_walk_hdr)
+            if len(data) % n_walk_hdr != 0:
+                raise ValueError('%s: %d rows is not a multiple of NWALKERS=%d' % (path, len(data), n_walk_hdr))
+            steps = np.arange(len(data) // n_walk_hdr)[step_slice]
+            #step-major rows: the rows of step s are s*n_walkers ... s*n_walkers + n_walkers-1
+            data = data[(steps[:, None] * n_walk_hdr + np.arange(n_walk_hdr)).ravel()]
 
         par_cols = [elem for elem in cols if elem != 'FIT_STATISTIC']
         flat = np.column_stack([np.asarray(data[elem], dtype=float) for elem in par_cols])
@@ -551,3 +568,128 @@ def reassess_chain(chain_file, discard, burn_per_walker=None, tau_rule='walker_m
             json.dump(sidecar, f, indent=1)
 
     return diag
+
+
+def mode_weight_check(chain_file, key, threshold, discard, band=None, block=20000, max_mcse=0.03,
+                      min_tau_multiple=50, max_shift=0.2, within_mode=True):
+    '''
+    Has a gw chain measured the weight of two modes separated along one parameter? For a posterior whose
+    modes the walkers cross only rarely (MAXI J1543 fine chain: zone-3 v_rms ~17 or ~350 km/s), the
+    per-parameter R-hat < 1.01 of chain diag is out of reach (it falls about as 1/length), while the
+    quantity that matters, the weight of the upper mode (f_upper_bar, below), can be measured long before. The checks, on
+    the steps after `discard`:
+        1. length: steps >= min_tau_multiple x tau of the ENSEMBLE fraction f(t) (fraction of the walkers
+           in the upper mode at step t, f_upper(t); f_upper_bar is its mean). tau from integrated_tau. The walkers of a gw
+           ensemble are not independent, so the per-walker tau would overstate the information
+        2. precision: MCSE(f_upper_bar) = sd(f_upper) sqrt(tau / steps) <= max_mcse, and the two halves agree within 2
+           sigma (sigma of the difference = 2 x MCSE, each half having about twice the MCSE)
+        3. within each mode: the median of every parameter (and of the fit statistic) moves by at most
+           max_shift x its within-mode sd between the two halves (log10 for parameters spanning more than
+           2 decades, as in the drift check of posterior_pion_MAXIJ1543)
+    Reported but not required: the rank R-hat of the mode indicator across walkers, the number of mode
+    switches per walker, the fraction of samples between the modes, the fraction per block of `block`
+    steps, the median fit statistic per mode.
+
+    key: parameter key as in read_chain (global index, or 'model:idx'). threshold: the mode boundary
+    (upper mode = values > threshold). band: (low, high) hysteresis for counting switches (a switch is
+    counted when a walker goes from below low to above high or back); None = (threshold, threshold).
+    within_mode=False skips check 3 (it reads every column of the file once).
+    Reads one column at a time from the memory-mapped file. Returns a dict; prints a report.
+    '''
+
+    import arviz as az
+
+    discard = int(discard)
+    band = (threshold, threshold) if band is None else band
+    with fits.open(chain_file, memmap=True) as hdul:
+        hdu = hdul['CHAIN']
+        n_w = int(hdu.header['NWALKERS'])
+        par_cols = [elem for elem in hdu.columns.names if elem != 'FIT_STATISTIC']
+        keys = [str(parse_column_name(elem)) for elem in par_cols]
+        if str(key) not in keys:
+            raise ValueError('no column for parameter %s in %s (keys %s)' % (key, chain_file, keys))
+
+        def column(name):
+            #(walker, step), rows being step-major
+            return np.asarray(hdu.data[name], dtype=float).reshape(-1, n_w).T
+
+        x = column(par_cols[keys.index(str(key))])
+        n_total = x.shape[1]
+        if n_total - discard < 2 * block:
+            raise ValueError('only %d steps per walker after discarding %d' % (n_total - discard, discard))
+        upper = x > threshold
+        frac = upper.mean(axis=0)
+        blocks = [float(frac[i:i + block].mean()) for i in range(0, n_total, block)]
+
+        # 1-2. ensemble fraction after the discard
+        sub = frac[discard:]
+        n = len(sub)
+        tau = float(integrated_tau(sub[None, :])[0])
+        f_upper = float(sub.mean())
+        mcse = float(sub.std() * math.sqrt(tau / n))
+        halves = (float(sub[:n // 2].mean()), float(sub[n // 2:].mean()))
+        length_ok = n >= min_tau_multiple * tau
+        mcse_ok = mcse <= max_mcse
+        halves_ok = abs(halves[1] - halves[0]) <= 2 * 2 * mcse
+
+        #walker level, reported only
+        rhat_indicator = float(az.rhat(np.ascontiguousarray(upper[:, discard:], dtype=float), method='rank'))
+        state = np.where(x[:, discard:] > band[1], 1, np.where(x[:, discard:] < band[0], 0, -1))
+        switches = np.array([np.count_nonzero(np.diff(row[row >= 0])) for row in state])
+        between = float(((x[:, discard:] >= band[0]) & (x[:, discard:] <= band[1])).mean()) \
+            if band[0] < band[1] else 0.
+        stat = column('FIT_STATISTIC')[:, discard:]
+        stat_modes = (float(np.median(stat[~upper[:, discard:]])) if (~upper[:, discard:]).any() else None,
+                      float(np.median(stat[upper[:, discard:]])) if upper[:, discard:].any() else None)
+
+        # 3. within-mode stability between the halves
+        shifts = {'lower': {}, 'upper': {}}
+        if within_mode:
+            in_upper = upper[:, discard:]
+            second = np.broadcast_to(np.arange(n) >= n // 2, in_upper.shape)
+            for name in par_cols + ['FIT_STATISTIC']:
+                y = column(name)[:, discard:]
+                if y.min() > 0 and y.max() / y.min() > 100:
+                    y = np.log10(y)
+                for mode, mask in (('lower', ~in_upper), ('upper', in_upper)):
+                    first_half, second_half = y[mask & ~second], y[mask & second]
+                    if first_half.size < 100 or second_half.size < 100:
+                        shifts[mode][name] = float('nan')
+                        continue
+                    sd = y[mask].std()
+                    shifts[mode][name] = float((np.median(second_half) - np.median(first_half)) / sd) if sd > 0 else 0.
+    worst = {mode: max(vals.items(), key=lambda kv: abs(kv[1]) if np.isfinite(kv[1]) else np.inf)
+             for mode, vals in shifts.items() if vals}
+    within_ok = all(np.isfinite(val) and abs(val) <= max_shift for _, val in worst.values()) if within_mode else None
+
+    checks = {'length': length_ok, 'mcse': mcse_ok, 'halves': halves_ok}
+    if within_mode:
+        checks['within_mode'] = within_ok
+    verdict = 'OK' if all(checks.values()) else 'WARN'
+    out = {'key': str(key), 'threshold': threshold, 'discard': discard, 'steps_per_walker': n_total,
+           'steps_used': n, 'f_upper': f_upper, 'mcse': mcse, 'tau_fraction': tau, 'ess_fraction': n / tau,
+           'halves': halves, 'blocks': blocks, 'block': block, 'rhat_indicator': rhat_indicator,
+           'switches_per_walker': {'median': float(np.median(switches)), 'min': int(switches.min()),
+                                   'max': int(switches.max())},
+           'fraction_between': between, 'median_statistic': {'lower': stat_modes[0], 'upper': stat_modes[1]},
+           'within_mode_shift': shifts, 'worst_shift': worst, 'checks': checks, 'verdict': verdict,
+           'recommended_steps_per_walker': None if length_ok else int(math.ceil(discard + min_tau_multiple * tau))}
+
+    print('mode weight of %s > %g, %d of %d steps per walker (discard %d):'
+          % (key, threshold, n, n_total, discard))
+    print('    fraction per %d-step block: %s' % (block, ' '.join('%.2f' % elem for elem in blocks)))
+    print('    f_upper_bar = %.3f +- %.3f (MCSE); tau of f_upper %.0f steps, %.1f tau used (need %g)%s'
+          % (f_upper, mcse, tau, n / tau, min_tau_multiple,
+             '' if length_ok else ' -> about %d steps per walker in total' % out['recommended_steps_per_walker']))
+    print('    halves %.3f / %.3f (%s); walker R-hat of the indicator %.3f (reported only)'
+          % (halves[0], halves[1], 'agree' if halves_ok else 'DIFFER by more than 2 sigma', rhat_indicator))
+    print('    switches per walker (band %s): median %d, min %d, max %d; %.3f of the samples between the modes'
+          % (band, out['switches_per_walker']['median'], switches.min(), switches.max(), between))
+    print('    median fit statistic: lower mode %s, upper mode %s'
+          % tuple('%.2f' % elem if elem is not None else '-' for elem in stat_modes))
+    if within_mode:
+        for mode, (name, val) in worst.items():
+            print('    %s mode: largest median shift between halves %.3f sd (%s)' % (mode, val, name))
+    print('    checks: %s -> %s' % (', '.join('%s %s' % (k, 'ok' if v else 'FAIL') for k, v in checks.items()),
+                                    verdict))
+    return out

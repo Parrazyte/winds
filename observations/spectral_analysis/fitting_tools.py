@@ -34,6 +34,7 @@ lines_std={         #don't change the first 8, there are explicit calls in the c
                   'FeKa26abs':r'FeXXVI K$\alpha$',
                   'NiKa27abs':r'NiXXVII K$\alpha$',
                   'FeKb25abs':r'FeXXV K$\beta$',
+                  'FeKg25abs':r'FeXXV K$\beta$',
                   'FeKb26abs':r'FeXXVI K$\beta$',
                   'FeKg26abs':r'FeXXVI K$\gamma$',
                   #these 4 are put at the end so they are not used in fakes computation etc since the computation will stop 

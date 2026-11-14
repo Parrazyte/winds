@@ -6655,7 +6655,7 @@ def format_ew():
 def xPlot(types,axes_input=None,plot_saves_input=None,plot_arg=None,includedlist=None,
           group_names='auto',
           hide_ticks=True,
-          secondary_x=True,legend_position=None,xlims=None,ylims=None,label_bg=False,
+          secondary_x=True,secondary_x_label_loc='center',legend_position=None,xlims=None,ylims=None,label_bg=False,
           mult_factors=None,label_indivcomps=False,
           no_name_data='auto',force_ylog_ratio=False,legend_ncols=None,
           force_xlin=False,force_ylin=False,
@@ -6672,7 +6672,12 @@ def xPlot(types,axes_input=None,plot_saves_input=None,plot_arg=None,includedlist
           addcomp_rebin=None,
           elinewidth_data=0.75,
           return_secondary_top=False,
-          minorticks_secax='auto'):
+          minorticks_secax='auto',
+          show_title=False,
+          plot_transi=False,transi_lines=None,transi_line_kwargs=None,transi_panels=None,
+          transi_label_panels='first',transi_label_inside='auto',transi_complex_only=False,
+          transi_redshift=0.,transi_label_kwargs=None,
+          legend_indiv_addcomp=False,addcomp_legend_names=None):
 
     '''
     Replot xspec plots using matplotib. Accepts custom types:
@@ -6710,6 +6715,9 @@ def xPlot(types,axes_input=None,plot_saves_input=None,plot_arg=None,includedlist
     hide ticks hide axis ticks for multiple plots and subplots
 
     secondary_x enables plotting an Angstrom top axis or not
+
+    secondary_x_label_loc: horizontal position of the secondary (top) axis label: 'center', 'left', 'right', or a
+        float in axis fraction (label centered on it). Moving it aside leaves room for transition labels (plot_transi)
 
     legend position forces a specific legend position
 
@@ -6767,6 +6775,40 @@ def xPlot(types,axes_input=None,plot_saves_input=None,plot_arg=None,includedlist
     addcomp_rebin: None or [float]*len(AllData.nGroups)
         if not None, do a separate plotting to get the addcomp components without lowering the resolution
         useful for cases where the components are visually rebinned with the source
+
+    legend_indiv_addcomp: add the additive components (plotted with Plot.add) to the legend of their panel
+        (data panels), one entry per component (from the first data group). Components entirely outside the
+        y range of the panel (e.g. faint background lines) get no entry
+    addcomp_legend_names: None (xspec component names, e.g. 'diskbb', 'powerlaw', prefixed by the source name for
+        the components of other sources, e.g. 'nxb1_gaussian_5') or list of custom names, one per additive
+        component of all the sources, in the xspec order (its length is checked). '' for no entry
+        Overrides label_indivcomps
+
+    Panels without any labelled artist get no legend (instead of an empty frame)
+
+    plot_transi: overlay the standard atomic transitions (vertical lines + line identifications) with
+        plot_transi (the function), on keV or angstrom x axes:
+        -transi_lines: None (all the resolved transitions in the x range) or list of lines_std_names. Complexes
+            (e.g. 'FeKa25abs', 'FeKa26abs', 'FeKb25abs') are replaced by their resolved transitions
+        -transi_line_kwargs: None or dict of axvline arguments (color, lw, ls, alpha...), default: plot_transi's
+            (grey, lw 0.5, dashed, over the whole panel height)
+        -transi_panels: None (all panels) or list of panel indices with the lines
+        -transi_label_panels: 'first' (the first of transi_panels), 'all' (all of transi_panels), or list of
+            panel indices with the labels (None: no labels)
+        -transi_label_inside: 'auto' (labels above the first panel of the figure, and inside the other panels,
+            which have another panel just above them), or bool. Above the first panel, the labels go just over
+            the tick labels of the secondary x axis if there is one, or over its label if they would overlap it
+            (move it aside with secondary_x_label_loc to keep them low)
+        -transi_complex_only: label only the complex names ('FeXXV K$\\alpha$'), not the individual transitions.
+            The line of each transition is still drawn
+        -transi_redshift: the lines are drawn at E/(1+transi_redshift)
+        -transi_label_kwargs: None or dict of other plot_transi arguments for the labels (fontsize, ion_fontsize,
+            transi_angle, ion_angle, label_pad, transi_alternate, merge_close, text_kwargs, label_offset...). The label color
+            defaults to the line color.
+            Manual vertical shift of all the labels: label_offset, in points, positive = away from the frame (up for
+            labels above a panel, down for labels inside it), negative = towards it. It is added to the automatic
+            position (e.g. just above the secondary axis tick labels), e.g. dict(label_offset=-4) for 4 points lower
+        With axes_input=None, the layout is tightened again after the overlay to keep the labels in the figure
 
     '''
 
@@ -6857,19 +6899,19 @@ def xPlot(types,axes_input=None,plot_saves_input=None,plot_arg=None,includedlist
         #plotting the title for the first axe
         if i_ax==0:
 
-            if axes_input is None:
+            if axes_input is None and show_title:
                 curr_ax.set_title(curr_save.labels[-1])
 
             if secondary_x and Plot.xAxis in ['keV','angstrom']:
                 #putting a wavelength copy of the x axis at the top
                 curr_ax_second=curr_ax.secondary_xaxis('top',functions=(ang2kev,ang2kev))
-                curr_ax_second.set_xlabel(r' Wavelength $(\AA)$' if Plot.xAxis=='keV' else 'keV')
+                secax_label=r' Wavelength $(\AA)$' if Plot.xAxis=='keV' else 'keV'
+                if type(secondary_x_label_loc)==str:
+                    curr_ax_second.set_xlabel(secax_label,loc=secondary_x_label_loc)
+                else:
+                    curr_ax_second.set_xlabel(secax_label,x=secondary_x_label_loc,ha='center')
 
-                if type(minorticks_secax)==bool and minorticks_secax:
-                    curr_ax_second.minorticks_on()
-                elif minorticks_secax=='auto':
-                        if curr_ax.get_xlim()[0]>1:
-                            curr_ax_second.minorticks_on()
+                #the minor ticks are set once the x limits are known (see below)
 
         #hiding the ticks values for the lower x axis if it's not in the last plot or if we're in a provided subplot
         if hide_ticks and (i_ax!=len(types_split)-1 or axes_input is not None):
@@ -7044,6 +7086,13 @@ def xPlot(types,axes_input=None,plot_saves_input=None,plot_arg=None,includedlist
             curr_ax.set_ylim(min(curr_ax.get_ylim()[0],round(min(ravel_ragged(curr_save.y-curr_save.yErr)),4)),
                           max(curr_ax.get_ylim()[1],round(max(ravel_ragged(curr_save.y+curr_save.yErr)),4)))
 
+        #minor ticks of the secondary axis, now that the x limits are set ('auto' tested the default (0,1) limits
+        #when this was done at the creation of the secondary axis, so it never turned them on)
+        if i_ax==0 and secondary_x and Plot.xAxis in ['keV','angstrom']:
+            if (type(minorticks_secax)==bool and minorticks_secax) or \
+               (type(minorticks_secax)==str and minorticks_secax=='auto' and curr_ax.get_xlim()[0]>1):
+                curr_ax_second.minorticks_on()
+
         comp_source_list=[]
         source_names=[]
         source_ncomps=[]
@@ -7080,6 +7129,35 @@ def xPlot(types,axes_input=None,plot_saves_input=None,plot_arg=None,includedlist
 
             else:
                 label_comps=ravel_ragged(curr_save.addcompnames)
+
+            #legend labels of the additive components (first group only)
+            if legend_indiv_addcomp:
+                n_addcomps_leg=len(curr_save.addcomps[0])
+                #xspec names: '_<comp>' for the default model, '<source>_<comp>' for the others
+                default_addcomp_names=[elem[1:] if elem.startswith('_') else elem for elem in curr_save.addcompnames[0]]
+                if addcomp_legend_names is not None:
+                    assert len(addcomp_legend_names)==n_addcomps_leg,\
+                        'Error: %i addcomp_legend_names given for %i additive components (xspec names: %s)'\
+                        %(len(addcomp_legend_names),n_addcomps_leg,default_addcomp_names)
+                    addcomp_leg_labels=list(addcomp_legend_names)
+                elif len(default_addcomp_names)==n_addcomps_leg:
+                    addcomp_leg_labels=default_addcomp_names
+                else:
+                    print('xPlot: %i xspec addcomp names (%s) for %i plotted additive components, '
+                          'using generic names'%(len(default_addcomp_names),default_addcomp_names,n_addcomps_leg))
+                    addcomp_leg_labels=['component %i'%(i+1) for i in range(n_addcomps_leg)]
+
+            def addcomp_label(id_grp,i_comp,comp_y):
+                if legend_indiv_addcomp:
+                    if id_grp!=0:
+                        return ''
+                    #no legend entry for components entirely outside the y range (e.g. faint background lines)
+                    y_low,y_high=curr_ax.get_ylim()
+                    comp_y=np.asarray(comp_y,dtype=float)
+                    if not np.any((comp_y>=y_low)&(comp_y<=y_high)):
+                        return ''
+                    return addcomp_leg_labels[i_comp]
+                return '' if not label_indivcomps else label_comps[i_comp] if id_grp==0 else ''
 
             for id_grp in range(curr_save.nGroups):
 
@@ -7138,7 +7216,8 @@ def xPlot(types,axes_input=None,plot_saves_input=None,plot_arg=None,includedlist
                     try:
                         curr_ax.plot(curr_save_use_addcomp.x[id_grp],curr_save_use_addcomp.addcomps[id_grp][i_comp]*mult_factor_grp,
                                      color=comp_color,
-                                 label='' if not label_indivcomps else label_comps[i_comp] if id_grp==0 else '',
+                                 label=addcomp_label(id_grp,i_comp,
+                                                     curr_save_use_addcomp.addcomps[id_grp][i_comp]*mult_factor_grp),
                                      linestyle=ls_types_group[id_grp] if addcomp_ls=='group'\
                                          else ls_types[(i_comp)%len(ls_types)],
                                      linewidth=1)
@@ -7146,7 +7225,8 @@ def xPlot(types,axes_input=None,plot_saves_input=None,plot_arg=None,includedlist
                         try:
                             curr_ax.plot(curr_save_use_addcomp.x[0],curr_save_use_addcomp.addcomps[id_grp][i_comp]*mult_factor_grp,
                                          color=comp_color,
-                                     label='' if not label_indivcomps else label_comps[i_comp] if id_grp==0 else '',
+                                     label=addcomp_label(id_grp,i_comp,
+                                                         curr_save_use_addcomp.addcomps[id_grp][i_comp]*mult_factor_grp),
                                          linestyle=ls_types_group[id_grp] if addcomp_ls == 'group' \
                                              else ls_types[(i_comp) % len(ls_types)],
                                          linewidth=1)
@@ -7166,7 +7246,8 @@ def xPlot(types,axes_input=None,plot_saves_input=None,plot_arg=None,includedlist
         main_leg_hd,main_leg_labli=combo_legend(curr_ax)
         #note: the default handlelength for items is 2, we double it if we're combining items to show the dash pattern
 
-        if not skip_main_legend:
+        #no legend at all for panels without labelled artists (matplotlib draws an empty frame otherwise)
+        if not skip_main_legend and len(main_leg_hd)>0:
             if AllData.nGroups>=5 and no_name_data=='auto':
                 if i_ax==0:
                     curr_ax.legend(main_leg_hd,main_leg_labli,loc=legend_position,
@@ -7205,6 +7286,70 @@ def xPlot(types,axes_input=None,plot_saves_input=None,plot_arg=None,includedlist
                              linewidth=1)
 
             ax_legend_sources.legend(loc=legend_sources_loc,title='sources',bbox_to_anchor=legend_sources_bbox)
+
+    #transition overlay, once all the panels (and their x limits) are set
+    if plot_transi:
+        if Plot.xAxis not in ['keV','angstrom']:
+            print("xPlot: plot_transi needs a keV or angstrom x axis (Plot.xAxis='%s'), skipping" % Plot.xAxis)
+        else:
+            if axes_input is None:
+                #tighten first so that the label geometry (merges, overlaps) is close to the final one
+                fig.tight_layout()
+
+            transi_panels_use=list(range(len(types_split))) if transi_panels is None else list(transi_panels)
+            if transi_label_panels is None:
+                transi_label_panels_use=[]
+            elif type(transi_label_panels)==str and transi_label_panels=='first':
+                transi_label_panels_use=transi_panels_use[:1]
+            elif type(transi_label_panels)==str and transi_label_panels=='all':
+                transi_label_panels_use=transi_panels_use
+            else:
+                transi_label_panels_use=list(transi_label_panels)
+
+            transi_line_kwargs_use={} if transi_line_kwargs is None else transi_line_kwargs
+            transi_args=dict(color=transi_line_kwargs_use.get('color','grey'))
+            if transi_label_kwargs is not None:
+                transi_args.update(transi_label_kwargs)
+
+            for i_ax in sorted(set(transi_panels_use+transi_label_panels_use)):
+
+                curr_ax=axes[i_ax]
+                labelled=i_ax in transi_label_panels_use
+                label_inside=(i_ax!=0) if transi_label_inside=='auto' else transi_label_inside
+
+                #labels above the top panel: over the secondary x axis if there is one. First just over its tick
+                #labels, then, if they overlap its label (e.g. not moved aside with secondary_x_label_loc), over it
+                label_offset=transi_args.get('label_offset',0.)
+                offsets=[label_offset]
+                sec_label=None
+                if labelled and not label_inside and i_ax==0 and secondary_x:
+                    renderer=curr_ax.figure.canvas.get_renderer()
+                    frame_top=curr_ax.get_window_extent(renderer).y1
+                    px_to_pt=72./curr_ax.figure.dpi
+                    sec_label=curr_ax_second.xaxis.label
+                    sec_label.set_visible(False)
+                    top_ticks=curr_ax_second.get_tightbbox(renderer).y1
+                    sec_label.set_visible(True)
+                    top_all=curr_ax_second.get_tightbbox(renderer).y1
+                    offsets=[label_offset+max(0.,top-frame_top)*px_to_pt for top in (top_ticks,top_all)]
+
+                for i_offset,offset in enumerate(offsets):
+                    texts_before=list(curr_ax.texts)
+                    mark_transitions(curr_ax,**{**transi_args,
+                                                'lines':transi_lines,'line_kwargs':transi_line_kwargs,
+                                                'noline':i_ax not in transi_panels_use or i_offset>0,
+                                                'noname':not labelled,
+                                                'complex_only':transi_complex_only,'redshift':transi_redshift,
+                                                'x_unit':Plot.xAxis,'label_inside':label_inside,
+                                                'label_offset':offset})
+                    if i_offset==len(offsets)-1:
+                        break
+                    new_texts=[elem for elem in curr_ax.texts if elem not in texts_before]
+                    sec_label_box=sec_label.get_window_extent(renderer)
+                    if not any(elem.get_window_extent(renderer).overlaps(sec_label_box) for elem in new_texts):
+                        break
+                    for elem in new_texts:
+                        elem.remove()
 
     if return_secondary_top:
         return curr_ax_second
@@ -7519,19 +7664,39 @@ def plot_std_ener(ax_ratio, ax_contour=None, plot_em=False, mode='ratio',exclude
 def plot_transi(ax, lines=None, plot_em=True, plot_abs=True, color='grey', line_lw=0.5, line_ls='--',
                 line_alpha=1., full_height=True, noline=False, noname=False, transi_angle=45., min_dx=0.03,
                 transi_alternate=True, merge_close=True, merge_tol=0.6, label_pad=2., fontsize=None,
-                ion_fontsize=None):
+                ion_fontsize=None, expand_complexes=True, complex_only=False, redshift=0., x_unit='keV',
+                label_inside=False, label_offset=0., line_kwargs=None, text_kwargs=None, ion_angle=0., ion_sep=1.):
     '''
     Marks the individual (resolved) standard transitions in the x range of ax: one vertical line per transition,
     and labels above the panel, with the ion names separated from the transition names.
-    Alternative to plot_std_ener for plot_indiv_transi=True displays (used by comp_ratio.plot_comp_ratio).
+    Alternative to plot_std_ener for plot_indiv_transi=True displays (used by comp_ratio.plot_comp_ratio and xPlot).
 
     lines: None (all the lines_std_names whose label has a resolved transition, e.g. 'FeXXV K$\\alpha$ (z)')
-        or a list of lines_std_names to show
+        or a list of lines_std_names to show. Complexes (names without a resolved transition, e.g. 'FeKa25abs')
+        are replaced by their transitions if expand_complexes (see below)
+    expand_complexes: replace each complex of lines by the resolved transitions of the same ion and side (abs/em),
+        e.g. 'FeKa25abs' -> FeKa25Z/Y/X/Wabs. Complexes without resolved transitions (or all of them if False) are
+        drawn at their mean energy, labelled with the ion name only
+    complex_only: draw the line of every transition but label only the ion/complex names (no transition names)
     plot_em/plot_abs: include the emission ('em' in the name) / absorption ('abs') lines
+    redshift: the lines are drawn at E/(1+redshift)
+    x_unit: unit of the x axis of ax, 'keV' or 'angstrom' (xspec's Plot.xAxis)
     color: color of the lines and labels
     line_lw, line_ls, line_alpha: width, style and alpha of the transition lines
+    line_kwargs: None or dict of axvline arguments overriding the above (e.g. dict(color='k', linestyle=':'))
+    text_kwargs: None or dict of ax.text arguments for all the labels (e.g. dict(color='k', fontstyle='italic'))
     full_height: lines over the whole panel height (True) or only above y=1 (False, as plot_std_ener)
     noline/noname: no lines / no labels
+    label_inside: labels inside the panel, stacked downwards from the top edge, instead of above it (mirrored
+        layout: transition row closest to the edge, then the ion names, then the upper transition row)
+    label_offset: additional distance in points between the frame top and the labels (e.g. to clear a secondary
+        top axis), also usable as a manual shift: positive = away from the frame, negative = towards it (all the
+        label rows move together)
+    ion_angle: rotation of the ion/complex names (degrees, counterclockwise). 0: horizontal, kept inside the panel
+        width, on a new row if they overlap horizontally (see below). Otherwise centered on the mean position of
+        their transitions, and two names overlap (-> new row) if their centers are closer than their mean width
+        along the text direction and than ion_sep font sizes across it: tilted names of close complexes can then
+        stay on one row (e.g. FeXXV/FeXXVI Kalpha on 2-10 keV, 10 inch wide, at 30 degrees)
 
     Labels, above the panel:
         -transition names (the part between parentheses, e.g. 'z', 'P$^{1/2}$') are centered on their transition
@@ -7557,20 +7722,50 @@ def plot_transi(ax, lines=None, plot_em=True, plot_abs=True, color='grey', line_
     fontsize, ion_fontsize: None for the matplotlib default
     '''
 
-    x_low, x_high = ax.get_xlim()
+    def is_resolved(line):
+        return '(' in lines_std[line] and ')' in lines_std[line]
+
+    def line_side(line):
+        return 'em' if 'em' in line else 'abs' if 'abs' in line else ''
 
     if lines is None:
-        lines = [elem for elem in lines_std_names if '(' in lines_std[elem] and ')' in lines_std[elem]]
+        lines = [elem for elem in lines_std_names if is_resolved(elem)]
+    elif expand_complexes:
+        #complexes replaced by their resolved transitions (same ion label and side), when there are some
+        lines_expanded = []
+        for line in lines:
+            transis = [] if is_resolved(line) else \
+                [elem for elem in lines_std_names if is_resolved(elem) and line_side(elem) == line_side(line)
+                 and lines_std[elem].split('(')[0].strip() == lines_std[line].strip()]
+            lines_expanded += transis if len(transis) > 0 else [line]
+        lines = lines_expanded
 
-    #transitions in the plotted range, sorted by energy, one per energy
+    if x_unit == 'keV':
+        def ener_to_x(ener):
+            return ener / (1 + redshift)
+    elif x_unit == 'angstrom':
+        def ener_to_x(ener):
+            return ang2kev(ener / (1 + redshift))
+    else:
+        raise ValueError("plot_transi: x_unit must be 'keV' or 'angstrom', not '%s'" % x_unit)
+
+    def axis_frac(x):
+        #position in axis fraction (also valid for log or inverted x axes)
+        return ax.transAxes.inverted().transform(ax.transData.transform((x, 0)))[0]
+
+    x_low, x_high = sorted(ax.get_xlim())
+
+    #transitions in the plotted range, sorted by position along the axis, one per position
     transitions = {}
     for line in lines:
         if ('em' in line and not plot_em) or ('abs' in line and not plot_abs):
             continue
-        ener = lines_e_dict[line][0]
-        if x_low <= ener <= x_high and ener not in transitions:
-            transitions[ener] = line
-    energies = sorted(transitions)
+        x_line = ener_to_x(lines_e_dict[line][0])
+        if x_low <= x_line <= x_high and x_line not in transitions:
+            transitions[x_line] = line
+    x_lines = sorted(transitions, key=axis_frac)
+
+    from matplotlib.cbook import normalize_kwargs
 
     if not noline:
         if full_height:
@@ -7579,11 +7774,13 @@ def plot_transi(ax, lines=None, plot_em=True, plot_abs=True, color='grey', line_
             line_ymin = np.log10(1 / ax.get_ylim()[0]) / np.log10(ax.get_ylim()[1] / ax.get_ylim()[0])
         else:
             line_ymin = (1 - ax.get_ylim()[0]) / (ax.get_ylim()[1] - ax.get_ylim()[0])
-        for ener in energies:
-            ax.axvline(x=ener, ymin=line_ymin, ymax=1., color=color, ls=line_ls, lw=line_lw, alpha=line_alpha,
-                       zorder=-1)
+        line_args = dict(color=color, linestyle=line_ls, linewidth=line_lw, alpha=line_alpha, zorder=-1)
+        if line_kwargs is not None:
+            line_args.update(normalize_kwargs(line_kwargs, mpl.lines.Line2D))
+        for x_line in x_lines:
+            ax.axvline(x=x_line, ymin=line_ymin, ymax=1., **line_args)
 
-    if noname or len(energies) == 0:
+    if noname or len(x_lines) == 0:
         return
 
     from matplotlib.transforms import ScaledTranslation
@@ -7591,8 +7788,13 @@ def plot_transi(ax, lines=None, plot_em=True, plot_abs=True, color='grey', line_
     fig = ax.figure
     renderer = fig.canvas.get_renderer()
 
-    def axis_frac(ener):
-        return (ener - x_low) / (x_high - x_low)
+    text_args = dict(color=color)
+    if text_kwargs is not None:
+        text_args.update(normalize_kwargs(text_kwargs, mpl.text.Text))
+
+    def make_text(x, y, s, **args):
+        args.update(text_args)
+        return ax.text(x, y, s, clip_on=False, **args)
 
     def height_pt(text):
         #height of the (rotated) text extent, in points
@@ -7611,8 +7813,8 @@ def plot_transi(ax, lines=None, plot_em=True, plot_abs=True, color='grey', line_
 
     def labels_overlap(label_a, label_b):
         #parallel rotated labels: center distance projected along and across the text direction
-        x_a = ax.transData.transform((label_a['energies'][-1], 0))[0]
-        x_b = ax.transData.transform((np.mean(label_b['energies']), 0))[0]
+        x_a = ax.transData.transform((label_a['xs'][-1], 0))[0]
+        x_b = ax.transData.transform((np.mean(label_b['xs']), 0))[0]
         w_a, h_a = size_px(label_a['text'])
         w_b, h_b = size_px(label_b['text'])
         angle = np.radians(transi_angle)
@@ -7626,29 +7828,46 @@ def plot_transi(ax, lines=None, plot_em=True, plot_abs=True, color='grey', line_
         pad_px = label_pad * fig.dpi / 72.
         return box_a.x0 < box_b.x1 + pad_px and box_b.x0 < box_a.x1 + pad_px
 
+    def ions_overlap(text_a, text_b):
+        if ion_angle == 0:
+            return x_overlap(text_a, text_b)
+        #parallel rotated names centered on their positions: center distance along and across the text direction
+        dx = ax.transAxes.transform((text_b.get_position()[0], 0))[0] - \
+            ax.transAxes.transform((text_a.get_position()[0], 0))[0]
+        w_a, h_a = size_px(text_a)
+        w_b, h_b = size_px(text_b)
+        angle = np.radians(ion_angle)
+        font_px = (text_a.get_size() + text_b.get_size()) / 2 * fig.dpi / 72.
+        return abs(dx * np.cos(angle)) < (w_a + w_b) / 2 + label_pad * fig.dpi / 72. and \
+            abs(dx * np.sin(angle)) < ion_sep * font_px
+
     #transition names, drawn at the frame top and raised once all the sizes are known
+    #(no text for complex_only, or for the complexes drawn at their mean energy: only their ion name is written)
     labels = []
     last_x = {0: -np.inf, 1: -np.inf}
-    for ener in energies:
-        label = lines_std[transitions[ener]]
+    for x_line in x_lines:
+        label = lines_std[transitions[x_line]]
         ion_name = label.split('(')[0].strip()
-        transi_name = label.split('(')[1].split(')')[0]
+        transi_name = label.split('(')[1].split(')')[0] if is_resolved(transitions[x_line]) else None
 
-        new = dict(ion=ion_name, names=[transi_name], energies=[ener],
-                   text=ax.text(ener, 1., transi_name, color=color, transform=ax.get_xaxis_transform(), ha='center',
-                                va='center', rotation=transi_angle, rotation_mode='anchor', fontsize=fontsize,
-                                clip_on=False))
+        new = dict(ion=ion_name, names=[transi_name], xs=[x_line], row=None, text=None)
+        if complex_only or transi_name is None:
+            labels.append(new)
+            continue
 
-        prev = labels[-1] if len(labels) > 0 else None
+        new['text'] = make_text(x_line, 1., transi_name, transform=ax.get_xaxis_transform(), ha='center',
+                                va='center', rotation=transi_angle, rotation_mode='anchor', fontsize=fontsize)
+
+        prev = next((elem for elem in reversed(labels) if elem['text'] is not None), None)
         if merge_close and prev is not None and prev['ion'] == ion_name and labels_overlap(prev, new):
             new['text'].remove()
             prev['names'].append(transi_name)
-            prev['energies'].append(ener)
+            prev['xs'].append(x_line)
             prev['text'].set_text(', '.join(prev['names']))
-            prev['text'].set_x(np.mean(prev['energies']))
+            prev['text'].set_x(np.mean(prev['xs']))
             continue
 
-        x_frac = axis_frac(ener)
+        x_frac = axis_frac(x_line)
         if not transi_alternate or x_frac - last_x[0] >= min_dx:
             new['row'] = 0
         elif x_frac - last_x[1] >= min_dx:
@@ -7661,37 +7880,45 @@ def plot_transi(ax, lines=None, plot_em=True, plot_abs=True, color='grey', line_
     rows = {row: [elem['text'] for elem in labels if elem['row'] == row] for row in (0, 1)}
     ions = {}
     for elem in labels:
-        ions.setdefault(elem['ion'], []).extend(elem['energies'])
+        ions.setdefault(elem['ion'], []).extend(elem['xs'])
 
     #ion names, kept inside the panel width, on as many rows as needed to avoid overlaps
     ion_texts = []
     last_on_level = {}
-    for ion_name, ion_energies in sorted(ions.items(), key=lambda item: np.mean(item[1])):
-        x_frac = axis_frac(np.mean(ion_energies))
-        if x_frac < 0.08:
-            x_pos, ha = 0., 'left'
-        elif x_frac > 0.92:
-            x_pos, ha = 1., 'right'
-        else:
+    for ion_name, ion_xs in sorted(ions.items(), key=lambda item: axis_frac(np.mean(item[1]))):
+        x_frac = axis_frac(np.mean(ion_xs))
+        if ion_angle != 0 or 0.08 <= x_frac <= 0.92:
             x_pos, ha = x_frac, 'center'
-        text = ax.text(x_pos, 1., ion_name, color=color, transform=ax.transAxes, ha=ha, va='center',
-                       fontsize=ion_fontsize, clip_on=False)
+        elif x_frac < 0.08:
+            x_pos, ha = 0., 'left'
+        else:
+            x_pos, ha = 1., 'right'
+        text = make_text(x_pos, 1., ion_name, transform=ax.transAxes, ha=ha, va='center', fontsize=ion_fontsize,
+                         rotation=ion_angle, rotation_mode='anchor')
         level = 0
-        while level in last_on_level and x_overlap(last_on_level[level], text):
+        while level in last_on_level and ions_overlap(last_on_level[level], text):
             level += 1
         last_on_level[level] = text
         ion_texts.append((text, level))
 
-    #vertical layout in points above the frame: lower row, ion name rows, upper row
+    #vertical layout in points from the frame top (upwards, or downwards if label_inside):
+    #lower row, ion name rows, upper row
+    sign = -1. if label_inside else 1.
     h_low = max([height_pt(elem) for elem in rows[0]], default=0.)
     h_ion = max([height_pt(elem) for elem, level in ion_texts], default=0.)
     h_up = max([height_pt(elem) for elem in rows[1]], default=0.)
     n_levels = 1 + max([level for elem, level in ion_texts], default=0)
 
+    #start of the ion names: after the lower row if there is one
+    ion_base = label_offset + label_pad + (h_low + label_pad if len(rows[0]) > 0 else 0.)
+
     for elem in rows[0]:
-        raise_by(elem, ax.get_xaxis_transform(), label_pad + h_low / 2)
+        raise_by(elem, ax.get_xaxis_transform(), sign * (label_offset + label_pad + h_low / 2))
     for elem, level in ion_texts:
-        raise_by(elem, ax.transAxes, label_pad + h_low + label_pad + level * (h_ion + label_pad) + h_ion / 2)
+        raise_by(elem, ax.transAxes, sign * (ion_base + level * (h_ion + label_pad) + h_ion / 2))
     for elem in rows[1]:
-        raise_by(elem, ax.get_xaxis_transform(),
-                 label_pad + h_low + label_pad + n_levels * (h_ion + label_pad) + h_up / 2)
+        raise_by(elem, ax.get_xaxis_transform(), sign * (ion_base + n_levels * (h_ion + label_pad) + h_up / 2))
+
+
+#alias for the functions with a plot_transi argument (xPlot), where the name plot_transi is shadowed
+mark_transitions = plot_transi

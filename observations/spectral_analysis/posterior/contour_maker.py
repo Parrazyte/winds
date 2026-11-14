@@ -18,6 +18,9 @@ Three levels:
                       the hard limits and the best fit, can overlay consecutive parts of the
                       chain as a visual convergence check, or make a 'paper' figure without the
                       diagnostics text. Saves png and pdf.
+    corner_chains     several chains of the same model (or subsets of them, e.g. the samples where a
+                      parameter that is not plotted sits in one mode) overlaid on the same axes,
+                      from chains loaded once with load_chain.
     corner_maxij1543  the MAXI J1543-564 pion model (TBabs x 3 pion absorbers x (powerlaw +
                       diskbb) + pion emission): physical labels, cz in km/s, covering fraction,
                       parameter sets per absorber.
@@ -44,6 +47,7 @@ from matplotlib.patches import Rectangle
 from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
 from scipy.ndimage import gaussian_filter
+from astropy.io import fits
 
 from chain_diagnostics import read_chain
 
@@ -51,6 +55,10 @@ from chain_diagnostics import read_chain
 SIGMA_LEVELS_2D = tuple(1. - np.exp(-0.5 * np.array([1., 2., 3.]) ** 2))
 
 DEFAULT_COLORS = ['#1f4e79', '#c0392b', '#2e8b57', '#8e44ad', '#d68910']
+
+#per-parameter colors (option param_colors): color of a 2D panel whose two parameters have different
+#colors (e.g. two velocity zones)
+MIXED_COLOR = '0.55'
 
 MARKER_STYLES = [dict(color='black', ls='-'), dict(color='#d68910', ls='-.'), dict(color='#7f8c8d', ls=':')]
 
@@ -185,10 +193,12 @@ def _contour_thresholds(hist, masses):
     return thr
 
 
-def _auto_range(datasets, i_par, limits, pad=0.04):
+def _auto_range(datasets, i_par, limits, pad=0.04, clip=False):
     '''
     Range of parameter i_par: extent of all datasets, padded, and widened to show a hard limit
     lying just outside it (a pile-up against a prior edge is then visible as such).
+    clip: the range stops at the hard limits instead (no hatched region beyond them), for limits that
+    are physical bounds and not only prior edges (e.g. a line width at 0)
     '''
 
     lo = min(np.min(elem[:, i_par]) for elem in datasets)
@@ -202,16 +212,17 @@ def _auto_range(datasets, i_par, limits, pad=0.04):
     if limits is not None and limits[i_par] is not None:
         lim_lo, lim_hi = limits[i_par]
         if lim_lo is not None and np.isfinite(lim_lo) and lo - 0.25 * width <= lim_lo <= lo + pad * width:
-            lo = min(lo, lim_lo - pad * width)
+            lo = lim_lo if clip else min(lo, lim_lo - pad * width)
         if lim_hi is not None and np.isfinite(lim_hi) and hi - pad * width <= lim_hi <= hi + 0.25 * width:
-            hi = max(hi, lim_hi + pad * width)
+            hi = lim_hi if clip else max(hi, lim_hi + pad * width)
     return lo, hi
 
 
-def _prepare(samples, weights, colors, ranges, limits, summary_samples, summary_weights):
+def _prepare(samples, weights, colors, ranges, limits, summary_samples, summary_weights, clip_limits=None):
     '''
     Common input parsing of both backends: list of datasets, weights, colors, ranges and the
-    samples used for the quantiles/titles/correlations.
+    samples used for the quantiles/titles/correlations. clip_limits: None or one bool per parameter,
+    see _auto_range (clip).
     '''
 
     datasets = [np.asarray(samples, dtype=float)] if not isinstance(samples, (list, tuple)) \
@@ -224,7 +235,8 @@ def _prepare(samples, weights, colors, ranges, limits, summary_samples, summary_
         weights = [weights] + [None] * (len(datasets) - 1)
     colors = colors or DEFAULT_COLORS[:len(datasets)]
     rng = [(ranges[i] if ranges is not None and ranges[i] is not None
-            else _auto_range(datasets, i, limits)) for i in range(n_par)]
+            else _auto_range(datasets, i, limits, clip=bool(clip_limits is not None and clip_limits[i])))
+           for i in range(n_par)]
 
     #histogram range: the axis range cut at the hard limits. The histograms (and so the smoothing,
     #contours and density squares) stop at the prior edge instead of leaking into the hatched
@@ -257,17 +269,29 @@ def _layout(fig, n_par, title_lines):
 
 def _decorate(fig, axes, rng, labels, titles, colors, n_set, summary_samples, summary_weights,
               quantiles, show_titles, title_lines, markers, limits, log_flags, show_corr, names,
-              suptitle, label_size, tick_size, title_size, grid=None):
+              suptitle, label_size, tick_size, title_size, grid=None, param_colors=None, color_names=None,
+              title_units=None, grid_layers=None):
     '''
     Everything drawn identically by both backends, after the histograms and contours:
     y range of the diagonal (both backends normalize the histograms to unit area), quantile
     lines and titles on the diagonal, hard limits, table grid nodes, markers, correlation
     coefficients, decimal ticks on the log axes, legend and description text.
+    param_colors (one color per parameter, single dataset): quantile lines, titles and axis labels
+    in the color of their parameter; color_names ({legend name: color}): one legend line each.
+    title_units: None or one unit string (or None/'') per parameter, written after the value of its title.
+    grid_layers: None, or (grid, line style, legend label) per set of grid nodes drawn in its own style, after
+    grid (GRID_STYLE, 'table grid node')
     '''
 
     n_par = len(rng)
     markers = markers or {}
+    layers = ([(grid, GRID_STYLE, 'table grid node')] if grid is not None else []) + list(grid_layers or [])
     log_flags = log_flags or [False] * n_par
+    if param_colors is not None and n_set == 1:
+        for i_par, color in enumerate(param_colors):
+            axes[-1, i_par].xaxis.label.set_color(color)
+            if i_par > 0:
+                axes[i_par, 0].yaxis.label.set_color(color)
 
     for i_row in range(n_par):
         for i_col in range(i_row + 1):
@@ -284,13 +308,17 @@ def _decorate(fig, axes, rng, labels, titles, colors, n_set, summary_samples, su
             # diagonal: quantiles and title (from the summary samples)
             if i_col == i_row and quantiles:
                 q_vals = weighted_quantile(summary_samples[:, i_col], quantiles, summary_weights)
+                diag_color = 'black' if n_set > 1 else colors[0] if param_colors is None else param_colors[i_col]
                 for elem in q_vals:
-                    ax.axvline(elem, color=colors[0] if n_set == 1 else 'black', ls='--', lw=0.8)
+                    ax.axvline(elem, color=diag_color, ls='--', lw=0.8)
                 if show_titles and len(quantiles) >= 3:
                     lin = 10. ** np.asarray(q_vals) if log_flags[i_col] else np.asarray(q_vals)
                     med, q_lo, q_hi = lin[len(lin) // 2], lin[0], lin[-1]
+                    unit = title_units[i_col] if title_units is not None and title_units[i_col] else ''
                     ax.set_title(titles[i_col] + (' = ' if title_lines == 1 else '\n')
-                                 + _fmt_title(med, med - q_lo, q_hi - med), fontsize=title_size)
+                                 + _fmt_title(med, med - q_lo, q_hi - med) + (' ' + unit if unit else ''),
+                                 fontsize=title_size,
+                                 color='black' if param_colors is None or n_set > 1 else diag_color)
 
             # hard limits: solid line (LIMIT_STYLE), region beyond hatched
             dims = [(i_col, ax.axvline, ax.axvspan)]
@@ -308,12 +336,13 @@ def _decorate(fig, axes, rng, labels, titles, colors, n_set, summary_samples, su
                            facecolor='none', edgecolor='0.75', hatch='////', lw=0)
 
             # table grid nodes: a line at each node inside the panel
-            for i_par, axline, _ in dims:
-                if grid is None or grid[i_par] is None:
-                    continue
-                for val in grid[i_par]:
-                    if rng[i_par][0] < val < rng[i_par][1]:
-                        axline(val, **GRID_STYLE)
+            for layer, style, _ in layers:
+                for i_par, axline, _ in dims:
+                    if layer[i_par] is None:
+                        continue
+                    for val in layer[i_par]:
+                        if rng[i_par][0] < val < rng[i_par][1]:
+                            axline(val, **style)
 
             # markers (best fit, ...)
             for i_mark, (m_name, m_vals) in enumerate(markers.items()):
@@ -359,13 +388,19 @@ def _decorate(fig, axes, rng, labels, titles, colors, n_set, summary_samples, su
     handles = []
     if names is not None:
         handles += [Line2D([], [], color=colors[i], lw=1.5, label=names[i]) for i in range(n_set)]
+    if color_names and param_colors is not None and n_set == 1:
+        shown = [name for name, color in color_names.items() if color in param_colors]
+        handles += [Line2D([], [], color=color_names[name], lw=1.5, label=name) for name in shown]
+        if len(set(param_colors)) > 1:
+            handles.append(Line2D([], [], color=MIXED_COLOR, lw=1.5, label='pair of different colors'))
     for i_mark, m_name in enumerate(markers):
         style = MARKER_STYLES[i_mark % len(MARKER_STYLES)]
         handles.append(Line2D([], [], marker='s', ms=4, lw=0.9, label=m_name, **style))
     if limits is not None and any(elem is not None for elem in limits):
         handles.append(Line2D([], [], label='hard limit (prior edge)', **LIMIT_STYLE))
-    if grid is not None and any(elem is not None for elem in grid):
-        handles.append(Line2D([], [], label='table grid node', **GRID_STYLE))
+    for layer, style, label in layers:
+        if any(elem is not None for elem in layer):
+            handles.append(Line2D([], [], label=label, **style))
 
     fig_h = fig.get_size_inches()[1]
     top_right = axes[0, -1].get_position()
@@ -392,7 +427,8 @@ def corner_plot(samples, labels=None, titles=None, weights=None, names=None, col
                 plot_points=True, max_points=1000, rasterize=False, markers=None, limits=None,
                 log_flags=None, show_corr=False, summary_samples=None, summary_weights=None,
                 title_lines=None, panel_size=1.6, label_size=11, tick_size=8, title_size=9,
-                suptitle=None, grid=None, fig=None):
+                suptitle=None, grid=None, grid_layers=None, param_colors=None, color_names=None,
+                title_units=None, clip_limits=None, fig=None):
     '''
     Corner plot of one or several sets of posterior samples, matplotlib only.
 
@@ -401,6 +437,14 @@ def corner_plot(samples, labels=None, titles=None, weights=None, names=None, col
     weights:     None, a (n_samples,) array, or a list (one per dataset, None allowed)
     names:       legend name per dataset (no legend entry if None)
     colors:      color per dataset (DEFAULT_COLORS)
+    param_colors: one color per parameter instead, single dataset only (e.g. one per velocity zone):
+                 histogram, quantile lines, title and axis label in the color of the parameter, 2D
+                 panel in the common color of its two parameters, or MIXED_COLOR if they differ
+    color_names: {legend name: color} for param_colors (only the colors present get an entry)
+    title_units: None or one unit string (or None/'') per parameter, written after the value in its title
+    clip_limits: None or one bool per parameter: True = its automatic range stops at its hard limits (no
+                 hatched region beyond), for limits that are physical bounds (a line width at 0), not
+                 just prior edges
     ranges:      list of (lo, hi) or None per parameter; None = auto (extent of the samples,
                  widened to a hard limit lying just outside it)
     bins:        bins per axis of the 2D histograms (= size of the density squares); bins_1d for
@@ -430,13 +474,15 @@ def corner_plot(samples, labels=None, titles=None, weights=None, names=None, col
     grid:        list of node values (in plotted coordinates) or None per parameter: the grid of an
                  interpolated table model, drawn as thin lines on the histograms and 2D panels
                  (GRID_STYLE), to see whether modes or valleys of the posterior sit on the nodes
-    fig:         existing empty figure to draw in (default: n_params*panel_size + 1.4 inches)
+    grid_layers: None, or a list of (grid, line style dict, legend label): several sets of grid nodes, each
+                 in its own style (e.g. one color per table, corner_chains(grid_layers=...)), after grid
+    fig:       existing empty figure to draw in (default: n_params*panel_size + 1.4 inches)
 
     Returns (fig, axes), axes of shape (n_params, n_params).
     '''
 
     datasets, weights, colors, rng, hist_rng, summary_samples, summary_weights = \
-        _prepare(samples, weights, colors, ranges, limits, summary_samples, summary_weights)
+        _prepare(samples, weights, colors, ranges, limits, summary_samples, summary_weights, clip_limits)
     n_set, n_par = len(datasets), datasets[0].shape[1]
     labels = labels or ['p%d' % i for i in range(n_par)]
     titles = titles or labels
@@ -445,6 +491,13 @@ def corner_plot(samples, labels=None, titles=None, weights=None, names=None, col
     if not isinstance(fill, (list, tuple)):
         fill = [fill] * n_set
     alpha_max = 0.85 if n_set == 1 else 0.5
+    if param_colors is not None and (n_set > 1 or len(param_colors) != n_par):
+        raise ValueError('param_colors needs a single dataset and one color per parameter')
+
+    def color_of(i_set, i_row, i_col):
+        if param_colors is None:
+            return colors[i_set]
+        return param_colors[i_row] if param_colors[i_row] == param_colors[i_col] else MIXED_COLOR
 
     if fig is None:
         size = n_par * panel_size + 1.4
@@ -464,7 +517,7 @@ def corner_plot(samples, labels=None, titles=None, weights=None, names=None, col
             if i_col == i_row:
                 for i_set, (data, w) in enumerate(zip(datasets, weights)):
                     ax.hist(data[:, i_col], bins=bins_1d, range=hist_rng[i_col], weights=w, density=True,
-                            histtype='step', color=colors[i_set], lw=1.2)
+                            histtype='step', color=color_of(i_set, i_row, i_col), lw=1.2)
                 ax.set_yticks([])
                 ax.set_ylim(bottom=0)
 
@@ -472,6 +525,7 @@ def corner_plot(samples, labels=None, titles=None, weights=None, names=None, col
             else:
                 y_rng = rng[i_row]
                 for i_set, (data, w) in enumerate(zip(datasets, weights)):
+                    color = color_of(i_set, i_row, i_col)
                     x, y = data[:, i_col], data[:, i_row]
                     hist, x_edges, y_edges = np.histogram2d(x, y, bins=bins, weights=w,
                                                             range=[hist_rng[i_col], hist_rng[i_row]])
@@ -498,20 +552,20 @@ def corner_plot(samples, labels=None, titles=None, weights=None, names=None, col
                         region.remove()
                         outside = np.where(~inside)[0]
                         outside = outside[::max(1, int(np.ceil(len(outside) / max_points)))]
-                        ax.scatter(x[outside], y[outside], s=1.5, color=colors[i_set], alpha=0.35,
+                        ax.scatter(x[outside], y[outside], s=1.5, color=color, alpha=0.35,
                                    lw=0, rasterized=rasterize, zorder=1)
                     if density and not fill[i_set]:
                         cmap = LinearSegmentedColormap.from_list(
-                            'density', [to_rgba(colors[i_set], 0.), to_rgba(colors[i_set], alpha_max)])
+                            'density', [to_rgba(color, 0.), to_rgba(color, alpha_max)])
                         ax.pcolormesh(x_edges, y_edges, np.ma.masked_less(hist.T, thr[0]), cmap=cmap,
                                       vmin=0, vmax=hist.max(), shading='flat', lw=0, rasterized=rasterize,
                                       zorder=2)
                     if fill[i_set]:
                         #outer (largest mass) level = lightest
-                        shades = [to_rgba(colors[i_set], alpha) for alpha in np.linspace(0.2, 0.75, len(thr))]
+                        shades = [to_rgba(color, alpha) for alpha in np.linspace(0.2, 0.75, len(thr))]
                         ax.contourf(x_g, y_g, hist_g.T, levels=list(thr) + [hist.max() * (1 + 1e-6)],
                                     colors=shades, zorder=2)
-                    ax.contour(x_g, y_g, hist_g.T, levels=thr, colors=[colors[i_set]],
+                    ax.contour(x_g, y_g, hist_g.T, levels=thr, colors=[color],
                                linewidths=np.linspace(0.6, 1.2, len(thr)), zorder=3)
                 ax.set_ylim(y_rng)
 
@@ -537,7 +591,8 @@ def corner_plot(samples, labels=None, titles=None, weights=None, names=None, col
 
     _decorate(fig, axes, rng, labels, titles, colors, n_set, summary_samples, summary_weights,
               quantiles, show_titles, title_lines, markers, limits, log_flags, show_corr, names,
-              suptitle, label_size, tick_size, title_size, grid=grid)
+              suptitle, label_size, tick_size, title_size, grid=grid, grid_layers=grid_layers,
+              param_colors=param_colors, color_names=color_names, title_units=title_units)
     return fig, axes
 
 
@@ -551,13 +606,16 @@ def corner_plot_corner(samples, labels=None, titles=None, weights=None, names=No
                        plot_points=True, max_points=None, rasterize=None, markers=None, limits=None,
                        log_flags=None, show_corr=False, summary_samples=None, summary_weights=None,
                        title_lines=None, panel_size=1.6, label_size=11, tick_size=8, title_size=9,
-                       suptitle=None, grid=None, fig=None):
+                       suptitle=None, grid=None, grid_layers=None, param_colors=None, color_names=None,
+                       title_units=None, clip_limits=None, fig=None):
     '''
     Same as corner_plot (same arguments and outputs), drawn by corner.corner: one call per dataset
     on the same figure, then the shared decorations. The ranges, levels and smoothing are passed
     explicitly, so the contours are comparable with the 'own' backend.
 
     Differences inherent to corner:
+        -param_colors: corner draws a dataset in one color, so all the parameters must have the same
+         one (raises otherwise; corner_chain then leaves this backend out)
         -points: corner draws every sample, always rasterized, and hides the ones inside the
          outermost contour under a fill of the background color; max_points and rasterize are
          ignored. A pdf of a large figure then needs a lot of memory (see pdf_raster_memory):
@@ -571,8 +629,13 @@ def corner_plot_corner(samples, labels=None, titles=None, weights=None, names=No
 
     import corner
 
+    if param_colors is not None:
+        if len(set(param_colors)) != 1 or isinstance(samples, (list, tuple)):
+            raise ValueError('the corner backend draws a single dataset in a single color: param_colors must'
+                             ' all be equal (use the "own" backend for several colors)')
+        colors = [param_colors[0]]
     datasets, weights, colors, rng, hist_rng, summary_samples, summary_weights = \
-        _prepare(samples, weights, colors, ranges, limits, summary_samples, summary_weights)
+        _prepare(samples, weights, colors, ranges, limits, summary_samples, summary_weights, clip_limits)
     n_set, n_par = len(datasets), datasets[0].shape[1]
     labels = labels or ['p%d' % i for i in range(n_par)]
     titles = titles or labels
@@ -629,7 +692,8 @@ def corner_plot_corner(samples, labels=None, titles=None, weights=None, names=No
 
     _decorate(fig, axes, rng, labels, titles, colors, n_set, summary_samples, summary_weights,
               quantiles, show_titles, title_lines, markers, limits, log_flags, show_corr, names,
-              suptitle, label_size, tick_size, title_size, grid=grid)
+              suptitle, label_size, tick_size, title_size, grid=grid, grid_layers=grid_layers,
+              param_colors=param_colors, color_names=color_names, title_units=title_units)
     return fig, axes
 
 
@@ -681,6 +745,29 @@ def table_grid_values(table_file):
                 for row in par.data[:n_int]}
 
 
+def jeffreys_keys(table, uniform_prior_keys):
+    '''
+    The keys of uniform_prior_keys that need the importance resampling to a uniform prior: those
+    sampled with a jeffreys prior. Keys sampled with a uniform prior already ('cons', e.g. a chain
+    run directly with uniform priors) are left out with a printed note, so the same call works for
+    both kinds of chains; any other prior (or no sidecar row) raises.
+
+    table: {str(key): sidecar parameter row}
+    Returns a list of keys, empty if no reweighting is needed.
+    '''
+
+    keep = []
+    for key in uniform_prior_keys:
+        prior = table.get(str(key), {}).get('prior')
+        if prior and prior[0] == 'jeffreys':
+            keep.append(key)
+        elif prior and prior[0] == 'cons':
+            print('parameter %s was sampled with a uniform prior already: not reweighted' % key)
+        else:
+            raise ValueError('parameter %s was sampled with prior %s, neither jeffreys nor uniform' % (key, prior))
+    return keep
+
+
 def uniform_prior_weights(samples, keys, table, uniform_prior_keys):
     '''
     Importance weights replacing the jeffreys (log-uniform) prior of some parameters by a uniform
@@ -718,7 +805,8 @@ def uniform_prior_weights(samples, keys, table, uniform_prior_keys):
     return weights, 1. / np.sum(weights ** 2) / weights.size
 
 
-def gaussian_equivalent_widths(lines, continuum=('powerlaw', 'diskbb'), model='', n_nodes=200, de=5e-3):
+def gaussian_equivalent_widths(lines, continuum=('powerlaw', 'diskbb'), model='', n_nodes=200, de=5e-3,
+                               sum_linked=False):
     '''
     Equivalent widths of gaussian lines, for corner_chain(derived=...): a function
     f(params, table) -> {norm key: (EW in eV, (lo, hi) limits)}.
@@ -740,6 +828,12 @@ def gaussian_equivalent_widths(lines, continuum=('powerlaw', 'diskbb'), model=''
                norms enter linearly; each may have at most one other free
                parameter, whose shape is tabulated on n_nodes values across its sampled range and
                interpolated linearly (frozen parameters are set to their value; links are refused)
+
+    sum_linked: also add the EW of every gaussian whose norm is linked to the line's norm ('= p<n>',
+               optionally '* <number>' or '/ <number>', e.g. the other line of a doublet tied at twice the norm):
+               the returned EW is then that of the sum, each line divided by the continuum at its own observed
+               centre. The linked lines must have a frozen LineE, and are shifted by the same velocity
+               (they are in the same vashift group)
 
     Limits: a norm hard limit at 0 maps to EW = 0, any other one to no limit (it depends on the
     continuum of each sample).
@@ -763,15 +857,29 @@ def gaussian_equivalent_widths(lines, continuum=('powerlaw', 'diskbb'), model=''
                 raise ValueError('linked parameter %s.%s is not supported' % (row['component'], row['name']))
             return params[str(row['key'])] if row['free'] else np.full(n_samp, row['value'])
 
-        # observed line centres
-        energies = {}
-        for key, v_key in lines.items():
-            comp = table[str(key)]['component']
+        def line_energy(norm_key):
+            comp = table[str(norm_key)]['component']
             line_e = [row for row in rows if row['component'] == comp and row['name'] == 'LineE']
             if len(line_e) != 1 or line_e[0]['free']:
-                raise ValueError('norm %s: its component %s needs one frozen LineE' % (key, comp))
+                raise ValueError('norm %s: its component %s needs one frozen LineE' % (norm_key, comp))
+            return line_e[0]['value']
+
+        # observed line centres; with sum_linked also those of the linked lines, keyed (norm key, linked key),
+        #with the factor of their link in factors
+        energies, factors = {}, {}
+        for key, v_key in lines.items():
             vel = 0. if v_key is None else value(table[str(v_key)])
-            energies[key] = line_e[0]['value'] * (1. - vel / C_KMS) * np.ones(n_samp)
+            energies[key] = line_energy(key) * (1. - vel / C_KMS) * np.ones(n_samp)
+            if not sum_linked:
+                continue
+            for row in rows:
+                link = re.fullmatch(r'=\s*p?(\d+)\s*(?:([*/])\s*([-+0-9.eE]+))?', row['link'].strip()) \
+                    if row['link'] else None
+                if link is None or link.group(1) != str(key) or row['name'] != 'norm':
+                    continue
+                op, number = link.group(2), link.group(3)
+                factors[(key, row['key'])] = 1. if op is None else float(number) if op == '*' else 1. / float(number)
+                energies[(key, row['key'])] = line_energy(row['key']) * (1. - vel / C_KMS) * np.ones(n_samp)
         e_all = np.concatenate(list(energies.values()))
         e_lo, e_hi = e_all.min() - 10 * de, e_all.max() + 10 * de
         n_bins = int(np.ceil((e_hi - e_lo) / de))
@@ -780,7 +888,7 @@ def gaussian_equivalent_widths(lines, continuum=('powerlaw', 'diskbb'), model=''
         # continuum: sum over the components of norm x shape (shape tabulated over its free parameter)
         chatter, Xset.chatter = Xset.chatter, 0
         AllModels.setEnergies('%.6f %.6f %d lin' % (e_lo, e_lo + n_bins * de, n_bins))
-        cont = {key: np.zeros(n_samp) for key in lines}
+        cont = {key: np.zeros(n_samp) for key in energies}
         try:
             xs_model = Model(' + '.join(continuum))
             for comp in continuum:
@@ -825,7 +933,11 @@ def gaussian_equivalent_widths(lines, continuum=('powerlaw', 'diskbb'), model=''
         for key in lines:
             row = table[str(key)]
             limits = tuple(0. if lim == 0 else None for lim in (row['hard_min'], row['hard_max']))
-            out[key] = (1e3 * params[str(key)] / cont[key], limits)
+            ew_vals = 1e3 * params[str(key)] / cont[key]
+            for (line_key, linked_key), factor in factors.items():
+                if line_key == key:
+                    ew_vals = ew_vals + 1e3 * factor * params[str(key)] / cont[(key, linked_key)]
+            out[key] = (ew_vals, limits)
         return out
 
     return ew
@@ -881,8 +993,8 @@ def compare_equivalent_widths(chain_file, lines, continuum=('powerlaw', 'diskbb'
         7     Fe XXVI Lya2    -11.089   -12.294   -13.886   -11.088   | 1.2e-1  8.0e-1  3.1e-4
         10    Fe XXVI Lya1    -14.047   -15.451   -15.209   -14.049   | 1.1e-1  4.5e-1  2.4e-4
         14    Fe XXV w        -16.821   -17.980   -17.146   -16.823   | 7.7e-2  3.1e-2  2.5e-4
-        18    Fe XXV y         -7.446    -8.067    -8.102    -7.448   | 9.4e-2  1.9e-1  2.5e-4
-        26    Fe XXV x         -5.079    -5.515    -6.219    -5.078   | 9.8e-2  3.0e-1  2.3e-4
+        18    Fe XXV x         -7.446    -8.067    -8.102    -7.448   | 9.4e-2  1.9e-1  2.5e-4
+        26    Fe XXV y         -5.079    -5.515    -6.219    -5.078   | 9.8e-2  3.0e-1  2.3e-4
         33    Fe XXV Heb      -12.216   -12.045   -12.215   -12.215   | 1.9e-2  3.4e-4  3.4e-4
         50    Fe XXVI Lyb      -2.546    -2.586    -3.149    -2.546   | 2.2e-2  3.8e-1  4.2e-4
         37    S XVI Lya2       -0.513    -0.515    -0.557    -0.513   | 6.3e-3  9.8e-2  1.7e-4
@@ -993,9 +1105,12 @@ def load_chain(chain_file, sidecar=None, discard=0, thin=None, max_samples=20000
     thin:         keep one step per walker out of thin; None = smallest stride giving at most
                   max_samples samples in total. Plotting does not need independent samples:
                   thinning only bounds the cost, the shape of the contours is unchanged
-                  (their noise is set by the ESS, not by the number of rows).
+                  (their noise is set by the ESS, not by the number of rows). For a gw chain
+                  without reweighting, only the retained steps are read from the file.
     uniform_prior_keys: None, or keys of jeffreys-prior parameters whose prior is replaced by a
-                  uniform one (uniform_prior_weights). Instead of the regular thinning, max_samples
+                  uniform one (uniform_prior_weights). Keys whose chain prior is uniform already
+                  are skipped (jeffreys_keys); if none is left, the regular thinning applies and
+                  the returned uniform_prior_keys is None. Instead of the regular thinning, max_samples
                   samples are drawn WITH replacement from all the samples after discard, with
                   probabilities proportional to the weights (importance resampling, as in
                   comp_ratio_plot_MC.load_draws): the result is an unweighted sample of the new
@@ -1016,10 +1131,6 @@ def load_chain(chain_file, sidecar=None, discard=0, thin=None, max_samples=20000
         reweighting)
     '''
 
-    chain = read_chain(chain_file)
-    samples, stat = chain['samples'], chain['statistic']        #(walker, step, par), (walker, step)
-    n_walk, n_steps, n_par = samples.shape
-
     sidecar_path = sidecar if sidecar is not None else find_sidecar(chain_file)
     side = None
     table = {}
@@ -1028,11 +1139,38 @@ def load_chain(chain_file, sidecar=None, discard=0, thin=None, max_samples=20000
             side = json.load(f)
         table = {str(row['key']): row for row in side.get('parameters', [])}
 
+    weight_ess_frac = None
+    if uniform_prior_keys:
+        #only the parameters sampled with a jeffreys prior: the others are uniform already
+        uniform_prior_keys = jeffreys_keys(table, uniform_prior_keys)
+
+    header = fits.getheader(chain_file, 'CHAIN')
+    gw_walkers = header.get('NWALKERS') if str(header.get('CHAINTYP', '')).strip() == 'GoodmanWeare' else None
+    if not uniform_prior_keys and gw_walkers:
+        #regular thinning of a gw chain: only the retained steps are read (memory map), not the whole chain
+        n_walk, n_steps = int(gw_walkers), header['NAXIS2'] // int(gw_walkers)
+        n_kept = n_steps - discard
+        if thin is None:
+            thin = max(1, int(np.ceil(n_walk * n_kept / max_samples)))
+        chain = read_chain(chain_file, step_slice=slice(discard, None, thin))
+        samples, stat = chain['samples'], chain['statistic']
+        n_par = samples.shape[2]
+        step_idx = np.arange(n_kept)[::thin]
+        flat, stat_flat = samples.transpose(1, 0, 2).reshape(-1, n_par), stat.T.ravel()
+        i_step, i_walk = np.repeat(step_idx, n_walk), np.tile(np.arange(n_walk), len(step_idx))
+        return {'samples': flat, 'step': i_step, 'walker': i_walk, 'statistic': stat_flat,
+                'uniform_prior_keys': None, 'weight_ess_frac': None, 'keys': chain['keys'],
+                'labels': chain['labels'], 'table': table, 'sidecar': side, 'sidecar_path': sidecar_path,
+                'n_walkers': n_walk, 'n_steps': n_steps, 'discard': discard, 'thin': thin}
+
+    chain = read_chain(chain_file)
+    samples, stat = chain['samples'], chain['statistic']        #(walker, step, par), (walker, step)
+    n_walk, n_steps, n_par = samples.shape
+
     if discard:
         samples, stat = samples[:, discard:], stat[:, discard:]
     n_kept = samples.shape[1]
 
-    weight_ess_frac = None
     if uniform_prior_keys:
         probs, weight_ess_frac = uniform_prior_weights(samples, chain['keys'], table, uniform_prior_keys)
         idx = np.random.default_rng(seed).choice(probs.size, max_samples, replace=True, p=probs.ravel())
@@ -1141,8 +1279,8 @@ def corner_chain(chain_file, params=None, labels=None, titles=None, log=None, sc
                  discard=0, thin=None, max_samples=200000, uniform_prior_keys=None, seed=0,
                  split=None, paper=False, backend='both',
                  decimal_log=True, show_limits=True, show_bestfit=True, show_minstat=False, title=True,
-                 table_grids=None, derived=None, save=None, formats=('png', 'pdf'), dpi=120, pdf_max_gb=1.,
-                 **corner_kw):
+                 table_grids=None, derived=None, param_colors=None, units=None, clip_limits=None, save=None,
+                 formats=('png', 'pdf'), dpi=120, pdf_max_gb=1., **corner_kw):
     '''
     Corner plot of a chain_runner chain file.
 
@@ -1178,12 +1316,22 @@ def corner_chain(chain_file, params=None, labels=None, titles=None, log=None, sc
               the sidecar rows. It is called on the samples, then on the best fit (arrays of 1); its
               (lo, hi) (None = no limit) replace the hard limits of these parameters. scale and log
               still apply after it
+    param_colors: {key or 'component.name': color}, one color per parameter instead of one per dataset
+              (see corner_plot; parameters not listed get DEFAULT_COLORS[0]); pass color_names
+              ({legend name: color}) for the legend. Not with split (the parts need their own colors:
+              ignored then, with a message). The corner backend draws one color only: with several, it is
+              left out of backend='both' (and raises if asked alone)
+    units:    {key or 'component.name': unit}: written after the value in the diagonal titles
+    clip_limits: keys or 'component.name' of the parameters whose automatic axis range stops at their
+              hard limits (no hatched region beyond): for limits that are physical bounds, e.g. line widths
+              at 0. The other hard limits are prior edges, shown with the hatched region beyond
     save:     base path of the images (an extension is stripped): writes <save>_<backend>.<fmt>
               for each format in formats, at dpi (the directory is created)
     pdf_max_gb: the pdf is skipped (with a message) when pdf_raster_memory predicts more than this
               (the corner backend's rasterized points on a large figure: ~6 GB for 17 parameters)
     corner_kw: passed to the backend (bins, smooth, show_corr, density, plot_points, fill,
-              panel_size, ...)
+              panel_size, ...). ranges may also be given as {key or 'component.name': (lo, hi)} in plotted
+              coordinates (after scale and log10), the other parameters keeping their automatic range
 
     Returns (figures, chain): figures = {backend: (fig, axes)}, chain as returned by load_chain
     plus 'columns' (the plotted column indices) and 'plotted' (the transformed samples).
@@ -1207,20 +1355,120 @@ def corner_chain(chain_file, params=None, labels=None, titles=None, log=None, sc
     chain = load_chain(chain_file, sidecar=sidecar, discard=discard, thin=thin, max_samples=max_samples,
                        uniform_prior_keys=uniform_prior_keys, seed=seed)
     chain['file'] = chain_file
+    prep = _chain_plot_data(chain, params, labels=labels, titles=titles, log=log, scale=scale,
+                            uniform_prior_keys=uniform_prior_keys, decimal_log=decimal_log, derived=derived,
+                            table_grids=table_grids)
+    data, is_log = prep['data'], prep['is_log']
+    limits = prep['limits'] if show_limits else None
+    markers = {}
+    if show_bestfit and prep['best'] is not None:
+        markers['best fit (no prior)'] = prep['best']
+    if show_minstat:
+        markers['lowest statistic sample'] = data[int(np.argmin(chain['statistic']))]
+
+    names = None
+    if split:
+        edges = np.linspace(0, chain['step'].max() + 1, int(split) + 1).astype(int)
+        parts = [(chain['step'] >= edges[k]) & (chain['step'] < edges[k + 1]) for k in range(int(split))]
+        datasets = [data[elem] for elem in parts]
+        names = ['steps %d-%d' % (edges[k] + discard, edges[k + 1] - 1 + discard) for k in range(int(split))]
+        #quantiles and titles from the whole chain, not from its first part
+        corner_kw.setdefault('summary_samples', data)
+    else:
+        datasets = data
+
+    if title is True:
+        title = chain_summary_text(chain)
+
+    colors_list = None
+    if param_colors and split:
+        print('corner_chain: param_colors ignored with split (the parts are told apart by their colors)')
+        corner_kw.pop('color_names', None)
+    elif param_colors:
+        colors_list = [_lookup(param_colors, key, row) or DEFAULT_COLORS[0]
+                       for key, row in zip(prep['keys'], prep['rows'])]
+        if len(set(colors_list)) > 1 and backend == 'both' and 'corner' in backends:
+            print('corner_chain: several param_colors, the corner backend (one color) is left out')
+            backends.remove('corner')
+
+    def per_param(mapping, default=None):
+        return [_lookup(mapping, key, row) if mapping else default for key, row in zip(prep['keys'], prep['rows'])]
+
+    if isinstance(corner_kw.get('ranges'), dict):
+        corner_kw['ranges'] = per_param(corner_kw['ranges'])
+    clip_list = None if not clip_limits else per_param({elem: True for elem in clip_limits}, False)
+
+    figures = {}
+    for name in backends:
+        fig, axes = BACKENDS[name](datasets, labels=prep['labels'], titles=prep['titles'], names=names,
+                                   markers=markers, limits=limits,
+                                   log_flags=is_log if decimal_log else None,
+                                   suptitle=title or None, grid=prep['grid'], param_colors=colors_list,
+                                   title_units=per_param(units) if units else None, clip_limits=clip_list,
+                                   **corner_kw)
+        figures[name] = (fig, axes)
+        if save:
+            _save_figure(fig, save, name, formats, dpi, pdf_max_gb, 'corner_chain')
+
+    chain['columns'] = prep['columns']
+    chain['plotted'] = data
+    return figures, chain
+
+
+def _lookup(mapping, key, row):
+    '''
+    Value of mapping for a parameter, looked up by key (1, '1', 'src:1') or by 'component.name'.
+    '''
+
+    if not mapping:
+        return None
+    if key in mapping:
+        return mapping[key]
+    for elem in mapping:
+        if str(elem) == key or (row is not None and elem == row['component'] + '.' + row['name']):
+            return mapping[elem]
+    return None
+
+
+def _save_figure(fig, save, backend, formats, dpi, pdf_max_gb, caller):
+    '''
+    Writes <save>_<backend>.<fmt> (an extension of save is stripped), skipping a pdf predicted to
+    need more than pdf_max_gb of memory (pdf_raster_memory).
+    '''
+
+    base = re.sub(r'\.(png|pdf)$', '', save)
+    os.makedirs(os.path.dirname(os.path.abspath(base)), exist_ok=True)
+    for fmt in formats:
+        if fmt == 'pdf' and pdf_raster_memory(fig, dpi) > pdf_max_gb * 1e9:
+            print('%s: %s_%s.pdf skipped, it would need about %.1f GB of memory'
+                  ' (rasterized artists; raise pdf_max_gb to force it)'
+                  % (caller, os.path.basename(base), backend, pdf_raster_memory(fig, dpi) / 1e9))
+            continue
+        fig.savefig('%s_%s.%s' % (base, backend, fmt), dpi=dpi)
+
+
+def _chain_plot_data(chain, params, labels=None, titles=None, log=None, scale=None, uniform_prior_keys=None,
+                     decimal_log=True, derived=None, table_grids=None):
+    '''
+    The plotted values of a chain loaded by load_chain, and what is drawn with them; the arguments are
+    those of corner_chain.
+
+    Returns a dict:
+        columns   plotted column indices of the chain; keys, rows: their keys (str) and sidecar rows
+        data      (n_samples, n_plotted) values after derived, scale and log10
+        is_log    per column, log10 applied
+        labels, titles   axis labels and diagonal title names
+        limits    hard limits in plotted coordinates (None without sidecar rows)
+        best      sidecar best fit in plotted coordinates (None without sidecar rows)
+        grid      table grid nodes in plotted coordinates per column, or None
+    '''
+
     cols = _resolve_params(params, chain)
     keys = [str(chain['keys'][i]) for i in cols]
     rows = [chain['table'].get(key) for key in keys]
 
     def lookup(mapping, i):
-        if not mapping:
-            return None
-        key, row = keys[i], rows[i]
-        if key in mapping:
-            return mapping[key]
-        for elem in mapping:
-            if str(elem) == key or (row is not None and elem == row['component'] + '.' + row['name']):
-                return mapping[elem]
-        return None
+        return _lookup(mapping, keys[i], rows[i])
 
     data = chain['samples'][:, cols].copy()
     derived_limits = {}
@@ -1270,14 +1518,11 @@ def corner_chain(chain_file, params=None, labels=None, titles=None, log=None, sc
         tit = lookup(titles, i)
         plot_titles.append(lab if tit is None else tit)
 
-    limits = None
-    if show_limits and any(elem is not None for elem in rows):
+    limits, best = None, None
+    if any(elem is not None for elem in rows):
         #a None limit (derived quantities) becomes nan: not drawn
         limits = [tuple(transform(derived_limits.get(keys[i], (row['hard_min'], row['hard_max'])), i))
                   if row is not None else None for i, row in enumerate(rows)]
-
-    markers = {}
-    if show_bestfit and any(elem is not None for elem in rows):
         best = [row['value'] if row is not None and keys[i] not in derived_limits else np.nan
                 for i, row in enumerate(rows)]
         if derived_limits and all(str(key) in chain['table'] for key in chain['keys']):
@@ -1285,9 +1530,7 @@ def corner_chain(chain_file, params=None, labels=None, titles=None, log=None, sc
             for key, (vals, _) in derived(best_params, chain['table']).items():
                 if str(key) in keys:
                     best[keys.index(str(key))] = vals[0]
-        markers['best fit (no prior)'] = np.array([transform(val, i) for i, val in enumerate(best)])
-    if show_minstat:
-        markers['lowest statistic sample'] = data[int(np.argmin(chain['statistic']))]
+        best = np.array([transform(val, i) for i, val in enumerate(best)])
 
     grid = None
     if table_grids:
@@ -1296,41 +1539,250 @@ def corner_chain(chain_file, params=None, labels=None, titles=None, log=None, sc
                 if row is not None and row['name'] in nodes.get(row['component'], {}) else None
                 for i, row in enumerate(rows)]
 
-    names = None
-    if split:
-        edges = np.linspace(0, chain['step'].max() + 1, int(split) + 1).astype(int)
-        parts = [(chain['step'] >= edges[k]) & (chain['step'] < edges[k + 1]) for k in range(int(split))]
-        datasets = [data[elem] for elem in parts]
-        names = ['steps %d-%d' % (edges[k] + discard, edges[k + 1] - 1 + discard) for k in range(int(split))]
-        #quantiles and titles from the whole chain, not from its first part
-        corner_kw.setdefault('summary_samples', data)
-    else:
-        datasets = data
+    return {'columns': cols, 'keys': keys, 'rows': rows, 'data': data, 'is_log': is_log,
+            'labels': plot_labels, 'titles': plot_titles, 'limits': limits, 'best': best, 'grid': grid}
 
+
+def _bestfit_markers(chains, preps, names):
+    '''
+    {legend name: best fit in plotted coordinates}, one per chain file: the sidecar best fit, named
+    'best fit (no prior), <name>' after the first dataset of that file (names: one per dataset).
+    '''
+
+    markers, seen = {}, []
+    for k, (chain, prep) in enumerate(zip(chains, preps)):
+        if prep['best'] is not None and chain.get('file') not in seen:
+            seen.append(chain.get('file'))
+            markers['best fit (no prior), %s' % names[k]] = prep['best']
+    return markers
+
+
+def _grid_layer_list(preps, grid_layers, colors, names):
+    '''
+    The grid_layers of corner_chains as drawn: [(nodes per parameter, line style, legend label)], the
+    datasets of grid_layers in order, each dotted in its color, without the nodes an earlier one drew
+    (closer than a tenth of the later dataset's node spacing). Datasets adding no node are left out.
+    '''
+
+    colors = colors if colors is not None else [DEFAULT_COLORS[k % len(DEFAULT_COLORS)] for k in range(len(preps))]
+    layers = []
+    drawn = [[] for _ in preps[0]['keys']]
+    for k in grid_layers:
+        if preps[k]['grid'] is None:
+            continue
+        new = []
+        for i_par, nodes in enumerate(preps[k]['grid']):
+            nodes = None if nodes is None else np.sort(np.asarray(nodes, dtype=float)[np.isfinite(nodes)])
+            if nodes is None or len(nodes) == 0:
+                new.append(None)
+                continue
+            tol = 0.1 * np.min(np.diff(nodes)) if len(nodes) > 1 else 0.
+            keep = [val for val in nodes if not any(abs(val - elem) <= tol for elem in drawn[i_par])]
+            drawn[i_par] += keep
+            new.append(np.array(keep) if keep else None)
+        if any(elem is not None for elem in new):
+            layers.append((new, dict(GRID_STYLE, color=colors[k]),
+                           'grid nodes, %s%s' % (names[k], ' (new nodes only)' if layers else '')))
+    return layers
+
+
+def corner_chains(chains, names, params=None, masks=None, colors=None, labels=None, titles=None, log=None,
+                  scale=None, decimal_log=True, limits_from=0, show_bestfit=True, table_grids=None, grid_from=0,
+                  grid_layers=None, summary_from=None, bestfit_names=None, title=True, backend='both', save=None,
+                  formats=('png', 'pdf'), dpi=120, pdf_max_gb=1., **corner_kw):
+    '''
+    Overlay of several chains of the same model (e.g. computed with two table grids), or of subsets of
+    them, in one corner plot: the multi-chain version of corner_chain(split=k).
+
+    chains:  one chain per dataset, as returned by load_chain with 'file' set. A chain can appear
+             several times (with different masks): load each file once and reuse it for several figures
+    names:   legend name per dataset
+    params, labels, titles, scale, decimal_log, corner_kw: as corner_chain, the same for every dataset;
+             params are resolved in each chain and must give the same keys
+    masks:   None, or one per dataset: None or a boolean array over the chain's samples, selecting a
+             subset (e.g. the samples where a parameter that is not plotted is in one of its modes)
+    colors:  one per dataset (default DEFAULT_COLORS)
+    log:     as corner_chain; None = decided from the first chain's priors (log-uniform ones in log10),
+             then applied to every dataset, so that all share the same axes
+    limits_from: index of the dataset whose hard limits are drawn (None: none). Only one set can be
+             drawn: chains with different limits (prior ranges) show those of this dataset only
+    show_bestfit: mark the sidecar best fit of each chain file, as 'best fit (no prior), <name>', with
+             the name of the first dataset of that file, or its entry in bestfit_names (one per dataset)
+    table_grids: None, or one {component: table file} (or None) per dataset; grid_from: index of the
+             dataset whose grid nodes are drawn
+    grid_layers: None (grid_from), or indices of datasets whose grid nodes are drawn, each dotted in the
+             color of its dataset, in this order: a node already drawn by an earlier dataset of the list
+             (closer than a tenth of the later dataset's node spacing) is not drawn again, so e.g. with
+             [coarse, fine] the fine table only adds its nodes between the coarse ones. Replaces grid_from
+    title:   True = the description of each chain file (chain_summary_text), or a string
+    summary_from: None = the quantiles and titles of the diagonal are those of the first dataset, or
+             the index of a dataset whose whole chain (without its mask) gives them, e.g. when the
+             datasets are parts of one chain
+    Returns (figures, preps): figures = {backend: (fig, axes)}, preps = the
+    _chain_plot_data dict of each dataset (before masking).
+    '''
+
+    n_set = len(chains)
+    if len(names) != n_set or (masks is not None and len(masks) != n_set):
+        raise ValueError('names and masks need one entry per chain')
+    backends = ['own', 'corner'] if backend == 'both' else [backend]
+    if 'corner' in backends:
+        try:
+            import corner  # noqa: F401
+        except ImportError:
+            if backend != 'both':
+                raise
+            print('corner_chains: the corner package is not importable, only the "own" backend is drawn')
+            backends.remove('corner')
+
+    grids = table_grids if table_grids is not None else [None] * n_set
+    preps = []
+    for k, chain in enumerate(chains):
+        prep = _chain_plot_data(chain, params, labels=labels, titles=titles, log=log, scale=scale,
+                                uniform_prior_keys=chain.get('uniform_prior_keys'), decimal_log=decimal_log,
+                                table_grids=grids[k])
+        if k == 0:
+            if log is None:
+                #the first chain's log10 choice for all, as keys
+                log = [key for key, flag in zip(prep['keys'], prep['is_log']) if flag]
+        elif prep['keys'] != preps[0]['keys']:
+            raise ValueError('%s: plotted keys %s differ from those of %s: %s'
+                             % (chain.get('file'), prep['keys'], chains[0].get('file'), preps[0]['keys']))
+        preps.append(prep)
+
+    datasets = [prep['data'] if masks is None or masks[k] is None else prep['data'][masks[k]]
+                for k, prep in enumerate(preps)]
+    for name, data in zip(names, datasets):
+        if len(data) == 0:
+            raise ValueError('dataset "%s" is empty' % name)
+    if summary_from is not None:
+        corner_kw.setdefault('summary_samples', preps[summary_from]['data'])
+
+    markers = _bestfit_markers(chains, preps, bestfit_names or names) if show_bestfit else {}
     if title is True:
-        title = chain_summary_text(chain)
+        files = []
+        for chain in chains:
+            if chain.get('file') not in [elem.get('file') for elem in files]:
+                files.append(chain)
+        title = '\n'.join(chain_summary_text(chain) for chain in files)
+        if corner_kw.get('show_titles', True):
+            title += '\ntitles and dashed quantiles: %s' % ('all of ' + os.path.basename(chains[summary_from]['file'])
+                                                            if summary_from is not None else names[0])
+
+    layers = None if grid_layers is None else _grid_layer_list(preps, grid_layers, colors, names)
 
     figures = {}
     for name in backends:
-        fig, axes = BACKENDS[name](datasets, labels=plot_labels, titles=plot_titles, names=names,
-                                   markers=markers, limits=limits,
-                                   log_flags=is_log if decimal_log else None,
-                                   suptitle=title or None, grid=grid, **corner_kw)
+        fig, axes = BACKENDS[name](datasets, labels=preps[0]['labels'], titles=preps[0]['titles'], names=names,
+                                   colors=colors, markers=markers,
+                                   limits=preps[limits_from]['limits'] if limits_from is not None else None,
+                                   log_flags=preps[0]['is_log'] if decimal_log else None,
+                                   suptitle=title or None,
+                                   grid=preps[grid_from]['grid'] if grid_from is not None and layers is None else None,
+                                   grid_layers=layers, **corner_kw)
         figures[name] = (fig, axes)
         if save:
-            base = re.sub(r'\.(png|pdf)$', '', save)
+            _save_figure(fig, save, name, formats, dpi, pdf_max_gb, 'corner_chains')
+    return figures, preps
+
+
+def composite_histograms(chains, names, params=None, masks=None, colors=None, labels=None, titles=None, log=None,
+                         scale=None, decimal_log=True, limits_from=0, show_bestfit=True, bestfit_names=None,
+                         table_grids=None, grid_layers=None, summary_from=0, quantiles=(0.16, 0.5, 0.84), bins=50,
+                         figsize=(7.5, 3.4), save=None, formats=('png', 'pdf'), dpi=150):
+    '''
+    The 1D marginals of corner_chains as separate figures: one figure per parameter, every dataset's histogram
+    overlaid, with the same plotted values, decorations and legend entries as the corner plot's diagonal.
+
+    Arguments as corner_chains (chains, names, params, masks, colors, labels, titles, log, scale, decimal_log,
+    limits_from, show_bestfit, bestfit_names, table_grids, grid_layers). summary_from: index of the dataset whose
+    quantiles (dashed black lines) and title value are shown; quantiles: their levels (the middle one is the
+    median of the title); bins: histogram bins over the plotted range.
+    save: None, or a base path: each figure is written as <save>_<key>_<component>_<parameter>.<fmt>, and closed.
+    Returns {key: (fig, ax)} (empty when saved).
+    '''
+
+    n_set = len(chains)
+    colors = colors if colors is not None else [DEFAULT_COLORS[k % len(DEFAULT_COLORS)] for k in range(n_set)]
+    grids = table_grids if table_grids is not None else [None] * n_set
+    preps = []
+    for k, chain in enumerate(chains):
+        prep = _chain_plot_data(chain, params, labels=labels, titles=titles, log=log, scale=scale,
+                                uniform_prior_keys=chain.get('uniform_prior_keys'), decimal_log=decimal_log,
+                                table_grids=grids[k])
+        if k == 0 and log is None:
+            log = [key for key, flag in zip(prep['keys'], prep['is_log']) if flag]
+        elif k > 0 and prep['keys'] != preps[0]['keys']:
+            raise ValueError('%s: plotted keys %s differ from those of %s: %s'
+                             % (chain.get('file'), prep['keys'], chains[0].get('file'), preps[0]['keys']))
+        preps.append(prep)
+    datasets = [prep['data'] if masks is None or masks[k] is None else prep['data'][masks[k]]
+                for k, prep in enumerate(preps)]
+    markers = _bestfit_markers(chains, preps, bestfit_names or names) if show_bestfit else {}
+    layers = [] if grid_layers is None else _grid_layer_list(preps, grid_layers, colors, names)
+    limits = preps[limits_from]['limits'] if limits_from is not None else None
+    is_log = preps[0]['is_log']
+
+    figures = {}
+    for i_par, key in enumerate(preps[0]['keys']):
+        fig, ax = plt.subplots(figsize=figsize)
+        rng = _auto_range(datasets, i_par, limits)
+        handles = []
+        for k, data in enumerate(datasets):
+            ax.hist(data[:, i_par], bins=bins, range=rng, density=True, histtype='step', color=colors[k], lw=1.5)
+            handles.append(Line2D([], [], color=colors[k], lw=1.5, label=names[k]))
+        ax.set_ylim(0, 1.1 * max(elem.get_path().vertices[:, 1].max() for elem in ax.patches))
+
+        q_vals = weighted_quantile(datasets[summary_from][:, i_par], quantiles)
+        for elem in q_vals:
+            ax.axvline(elem, color='black', ls='--', lw=0.8)
+        lin = 10. ** np.asarray(q_vals) if is_log[i_par] else np.asarray(q_vals)
+        med = lin[len(lin) // 2]
+        ax.set_title(preps[0]['titles'][i_par] + ' = ' + _fmt_title(med, med - lin[0], lin[-1] - med), fontsize=10)
+
+        if limits is not None and limits[i_par] is not None:
+            for i_side, lim in enumerate(limits[i_par]):
+                if lim is not None and np.isfinite(lim) and rng[0] <= lim <= rng[1]:
+                    ax.axvline(lim, **LIMIT_STYLE)
+                    ax.axvspan(*((rng[0], lim) if i_side == 0 else (lim, rng[1])),
+                               facecolor='none', edgecolor='0.75', hatch='////', lw=0)
+                    if not any(elem.get_label() == 'hard limit (prior edge)' for elem in handles):
+                        handles.append(Line2D([], [], label='hard limit (prior edge)', **LIMIT_STYLE))
+        for layer, style, label in layers:
+            nodes = [] if layer[i_par] is None else [val for val in layer[i_par] if rng[0] < val < rng[1]]
+            for val in nodes:
+                ax.axvline(val, **style)
+            if nodes:
+                handles.append(Line2D([], [], label=label, **style))
+        for i_mark, (m_name, m_vals) in enumerate(markers.items()):
+            style = MARKER_STYLES[i_mark % len(MARKER_STYLES)]
+            if np.isfinite(m_vals[i_par]):
+                ax.axvline(m_vals[i_par], lw=0.9, **style)
+                handles.append(Line2D([], [], lw=0.9, label=m_name, **style))
+
+        ax.set_xlim(rng)
+        if decimal_log and is_log[i_par]:
+            pos, tick_labels = decimal_log_ticks(*rng)
+            ax.set_xticks(pos)
+            ax.set_xticklabels(tick_labels)
+        ax.set_xlabel(preps[0]['labels'][i_par])
+        ax.set_yticks([])
+        ax.set_ylabel('posterior density')
+        #outside the axes, on the right: the histograms of several datasets fill the panel
+        ax.legend(handles=handles, fontsize=7, frameon=False, loc='upper left', bbox_to_anchor=(1.02, 1.))
+        fig.tight_layout()
+
+        if save:
+            row = preps[0]['rows'][i_par] or {}
+            tag = re.sub(r'[^A-Za-z0-9]+', '_', '%s_%s_%s' % (key, row.get('component', ''), row.get('name', '')))
+            base = re.sub(r'\.(png|pdf)$', '', save) + '_' + tag.strip('_')
             os.makedirs(os.path.dirname(os.path.abspath(base)), exist_ok=True)
             for fmt in formats:
-                if fmt == 'pdf' and pdf_raster_memory(fig, dpi) > pdf_max_gb * 1e9:
-                    print('corner_chain: %s_%s.pdf skipped, it would need about %.1f GB of memory'
-                          ' (rasterized artists; raise pdf_max_gb to force it)'
-                          % (os.path.basename(base), name, pdf_raster_memory(fig, dpi) / 1e9))
-                    continue
-                fig.savefig('%s_%s.%s' % (base, name, fmt), dpi=dpi)
-
-    chain['columns'] = cols
-    chain['plotted'] = data
-    return figures, chain
+                fig.savefig('%s.%s' % (base, fmt), dpi=dpi)
+            plt.close(fig)
+        else:
+            figures[key] = (fig, ax)
+    return figures
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1464,6 +1916,17 @@ MAXIJ1543_PRIOR_OUTPUT = {False: ('omega_vrms_loguniform_priors', 'logu'),
                           True: ('omega_vrms_uniform_priors', 'unif')}
 
 
+def maxij1543_chain_uniform(table):
+    '''
+    True if the chain was sampled with uniform priors on all of MAXIJ1543_UNIFORM_PRIOR_PARAMS (as the
+    fine zone-1 chains, posterior_pion_MAXIJ1543.py steps 14-16): uniform_priors=True then needs no
+    reweighting, and the jeffreys version (uniform_priors=False) is not available from such a chain.
+    table: {str(key): sidecar parameter row}
+    '''
+    by_name = {row['component'] + '.' + row['name']: row for row in table.values()}
+    return all((by_name.get(elem, {}).get('prior') or [None])[0] == 'cons' for elem in MAXIJ1543_UNIFORM_PRIOR_PARAMS)
+
+
 def corner_maxij1543(chain_file=MAXIJ1543_CHAIN, select='all', velocity=True, covering_fraction=True,
                      uniform_priors=False, table_grid=False, save=None, **kw):
     '''
@@ -1504,7 +1967,12 @@ def corner_maxij1543(chain_file=MAXIJ1543_CHAIN, select='all', velocity=True, co
             params += [elem for elem in sets[name.strip()] if elem not in params]
     else:
         params = list(select)
+    if not uniform_priors and maxij1543_chain_uniform(table):
+        raise ValueError('%s was sampled with uniform priors on %s: its posterior with jeffreys priors would need '
+                         'a reweighting by 1/x, not implemented. Use uniform_priors=True'
+                         % (chain_file, ', '.join(MAXIJ1543_UNIFORM_PRIOR_PARAMS)))
     if uniform_priors:
+        #for a chain sampled with uniform priors already, load_chain skips the reweighting (jeffreys_keys)
         by_name = {row['component'] + '.' + row['name']: row['key'] for row in table.values()}
         kw['uniform_prior_keys'] = [by_name[elem] for elem in MAXIJ1543_UNIFORM_PRIOR_PARAMS]
 
@@ -1566,6 +2034,13 @@ def make_maxij1543_figures(chain_file=MAXIJ1543_CHAIN, discard=10000, uniform_pr
 
     import subprocess
     import sys
+    sidecar = find_sidecar(chain_file)
+    if sidecar is not None and False in uniform_priors:
+        with open(sidecar) as f:
+            table = {str(row['key']): row for row in json.load(f)['parameters']}
+        if maxij1543_chain_uniform(table):
+            print('make_maxij1543_figures: %s was sampled with uniform priors: only the uniform-prior set' % chain_file)
+            uniform_priors = [elem for elem in uniform_priors if elem]
     for uniform in uniform_priors:
         for backend, run in figure_set:
             code = ("from contour_maker import *\n"

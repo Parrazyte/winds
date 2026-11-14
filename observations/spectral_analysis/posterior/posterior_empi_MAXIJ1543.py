@@ -48,6 +48,9 @@ import os
 import subprocess
 import sys
 
+from matplotlib import colormaps
+from matplotlib.colors import to_hex
+
 POSTERIOR_DIR = '/home/parrazyte/Documents/Work/Scripts/Python/winds/observations/spectral_analysis/posterior'
 sys.path.insert(0, POSTERIOR_DIR)
 
@@ -59,22 +62,48 @@ CHAIN_FILE = os.path.join(OUT_DIR, 'MAXIJ1543_empi_all_free.fits')
 NEST_FILE = os.path.join(OUT_DIR, 'MAXIJ1543_empi_nest.fits')
 CORNER_DIR = os.path.join(OUT_DIR, 'corner')
 
-#WHAT TO RUN, one value:
-#    'setup'        steps 1-4 only: restore, structure check, prior ranges, starting-fit check
-#    'gw_pilot'     step 5: 100 steps per walker (time per step, walker start, sticky walkers)
-#    'gw_prod'      step 6: production chain, needs the pilot sidecar
-#    'gw_continue'  step 7: append steps to the production chain (if its verdict is WARN)
-#    'nest'         step 8: nested sampling, independent check for missed modes (optional)
-#    'reassess', 'summary', 'corner'   steps 9-11: read the finished chain, no XSPEC
-#    'ew_check'     step 12: equivalent widths of the corner plots vs XSPEC eqwidth (own process)
-WHAT = 'gw_continue'
+#WHAT TO RUN, one value. The XSPEC runs (setup, gw_*, nest) all do steps 1-4 first; the read-only ones
+#(reassess, summary, corner, ew_check) skip them.
+#    'setup'        steps 1-4 only, prints only: restores XCM, checks that the free parameters are FREE_KEYS,
+#                   sets the prior ranges (LIMITS), refits and prints each free parameter with its distance to
+#                   its limits in sigma (a posterior cut by its prior range shows up here)
+#    'gw_pilot'     step 5: short test chain (100 steps per walker) into PILOT (.fits/.json): time per step,
+#                   walker start ("gaussian fit" or the fallback), sticky walkers. Its tau is only a lower bound
+#    'gw_prod'      step 6: production chain into CHAIN_FILE (30000 steps per walker + 2000 burn, seed 4027),
+#                   started from the pilot sidecar. Refuses to overwrite an existing chain. Done 2026-10-28
+#    'gw_continue'  step 7: appends CONTINUE_STEPS steps per walker to CHAIN_FILE (copy .bak_cont<k> made
+#                   first), with CONTINUE_SEED: give every append a new seed. Only if the verdict is WARN
+#                   after 'reassess'. 40000 steps take about 12 h (0.0224 s per walker-step, 48 walkers).
+#                   Five appends done, chain converged (step 7 notes): not needed any more
+#    'nest'         step 8: nested sampling into NEST_FILE, an independent check for modes gw would miss
+#                   (e.g. the broad/narrow Fe XXVI split). Optional, never run on this model
+#    'reassess'     step 9: diagnostics of CHAIN_FILE after dropping the first DISCARD steps per walker
+#                   (R-hat, ESS, tau, burn, walker tau ratios), printed; an OK verdict is written to the sidecar.
+#                   Rerun after any 'gw_continue'
+#    'summary'      step 10: prints a posterior table of CHAIN_FILE: median, 68% interval, 90% one-sided bounds
+#                   of the norms and widths, distance of the 0.5/99.5% quantiles to the prior limits
+#    'corner'       step 11: corner plots of CORNER_FILE (CORNER_FIGURES: each zone, pairs of zones, unshifted
+#                   lines, continuum, fe_broad, all, all_paper) into CORNER_DIR, in the zone colors; line norms
+#                   as equivalent widths if CORNER_EW. One subprocess per figure
+#    'ew_check'     step 12: the equivalent widths of the corner plots against XSPEC eqwidth, at the best fit
+#                   and on EW_CHECK_SAMPLES samples of CORNER_FILE, printed (own process, own XSPEC session)
+#    'table'        step 13: parameter table of the paper (tab:param_empi) into TABLE_DIR: chain quantiles and
+#                   equivalent widths (own process), then in this XSPEC session at the best fit: C-stat/dof,
+#                   2-10 keV flux on chain draws, Delta C-stat per line complex. Writes the JSONs, the .tex and
+#                   a report of every number (table_empi_MAXIJ1543.py). About 15-30 min
+#    'table_tex'    step 14: the .tex and report only, from the JSONs of 'table' (no XSPEC): to change the
+#                   layout or TABLE_CONFIG without recomputing
+#    'table_extra'  step 15: quantities beyond the table, 1 and 3 sigma (Maxime 2026-11-10): EW of every transition,
+#                   EW ratios, narrow widths, broad-component velocity, with Monte-Carlo errors of the 3 sigma
+#                   quantiles. Own process (EWs), into TABLE_DIR (JSON + report). About 2 min
+WHAT = 'corner'
 
 #gw: 48 walkers = 2D. Each half-ensemble is 24 proposals, split over min(n_parallel, 24) workers in
 #rounds (XSPEC Chain.cxx): 12 workers = 2 even rounds. The machine has 12 physical cores.
 WALKERS = 48
 N_PARALLEL = 12
 #post-run burn-in, in steps per walker, used by the read-only blocks: set it from 'reassess'
-DISCARD = 4000
+DISCARD = 5000
 
 #source model keys (global indices, as in show param)
 CONTINUUM_KEYS = (1, 3, 74, 75)
@@ -105,20 +134,32 @@ LABELS = {1: 'nH (1e22 cm-2)', 3: 'powerlaw norm', 74: 'Tin (keV)', 75: 'diskbb 
           61: 'v broad Fe XXVI (km/s)',
           6: 'sigma Fe XXVI (km/s)', 13: 'sigma Fe XXV (km/s)', 36: 'sigma S XVI (km/s)',
           63: 'sigma broad Fe XXVI (km/s)',
-          7: 'N 6.952 Fe XXVI Lya2', 10: 'N 6.973 Fe XXVI Lya1', 14: 'N 6.700 Fe XXV w',
-          18: 'N 6.682 Fe XXV y', 26: 'N 6.668 Fe XXV x', 33: 'N 7.881 Fe XXV Heb',
-          37: 'N 2.620 S XVI (2x)', 50: 'N 8.246 Fe XXVI Lyb (2x)', 60: 'N 8.2955',
+          7: 'N 6.952 Fe XXVI Lya2', 10: 'N 6.973 Fe XXVI Lya1', 14: 'N 6.700 Fe XXV Hea w',
+          18: 'N 6.682 Fe XXV Hea x', 26: 'N 6.668 Fe XXV Hea y', 33: 'N 7.881 Fe XXV Heb w',
+          37: 'N 2.620 S XVI (2x)', 50: 'N 8.246 Fe XXVI Lyb (2x)', 60: 'N 8.2955 Fe XXV Heg w',
           64: 'N broad 6.952 (2x)', 70: 'N 6.660', 73: 'N 6.616'}
 
-#velocity zones: each free vashift velocity with the lines it shifts (including the vashifts of the xcm
-#linked to it: 11, 15, 19, 23, 27, 47 = p4), numbered in model order. A zone holds the free widths of
-#its lines even when they are tied to a width of another zone (the 8.29 keV pair has the Fe XXV width 13)
-ZONES = {'zone1': [4, 6, 13, 7, 10, 14, 18, 26, 33, 50],   #Fe XXVI Lya and Lyb, Fe XXV w, y, x and Heb
-         'zone2': [34, 36, 37],                              #S XVI Lya
-         'zone3': [54, 13, 60],                              #8.29 keV pair
-         'zone4': [61, 63, 64]}                              #broad Fe XXVI Lya
-#lines outside any vashift (fixed energies), with their width (tied to 13)
-UNSHIFTED_KEYS = [13, 70, 73]
+#velocity groups: each free vashift velocity with the lines it shifts (including the vashifts of the xcm
+#linked to it: 11, 15, 19, 23, 27, 47 = p4). A group holds the free widths of its lines even when they
+#are tied to a width of another group (the 8.29 keV pair has the Fe XXV width 13)
+VELOCITY_GROUPS = {4: [4, 6, 13, 7, 10, 14, 18, 26, 33, 50],   #Fe XXVI Lya and Lyb, Fe XXV w, y, x and Heb
+                   34: [34, 36, 37],                           #S XVI Lya
+                   54: [54, 13, 60],                           #8.29 keV pair
+                   61: [61, 63, 64]}                           #broad Fe XXVI Lya
+#zones of the figures, named and colored as the photoionization zones (ZONE_COLORS): zone 1 the Fe XXV/XXVI
+#lines with the 8.29 keV pair (its own velocity 54, compatible with zone 1's, is discussed in the text),
+#zone 2 the broad Fe XXVI Lya, zone 3 S XVI
+#Order in the figures: velocity, widths, then the line norms (or EWs) by increasing rest energy. Zone 1: v_1,
+#sigma Fe XXV (13) before sigma Fe XXVI (6), then Fe XXV He-alpha y, x, w (6.668, 6.682, 6.700 keV), Fe XXVI Ly-alpha
+#P1/2, P3/2 (6.952, 6.973), Fe XXV He-beta w (7.881), Fe XXVI Ly-beta (8.246), and last the Fe XXV He-gamma w line
+#(8.2955) just after its own velocity (54)
+ZONES = {'zone1': [4, 13, 6, 26, 18, 14, 7, 10, 33, 50, 54, 60],
+         'zone2': VELOCITY_GROUPS[61],
+         'zone3': VELOCITY_GROUPS[34]}
+if sorted(ZONES['zone1']) != sorted(set(VELOCITY_GROUPS[4] + VELOCITY_GROUPS[54])):
+    raise RuntimeError('zone 1 must hold the parameters of the velocity groups 4 and 54')
+#lines outside any vashift (fixed energies), with their width (tied to 13), by increasing energy (6.616, 6.660 keV)
+UNSHIFTED_KEYS = [13, 73, 70]
 
 CORNER_SETS = dict(ZONES)
 for zone_a, zone_b in itertools.combinations(ZONES, 2):
@@ -131,42 +172,85 @@ if sorted(CORNER_SETS['all']) != FREE_KEYS:
     raise RuntimeError('the zones and other corner sets do not cover the free parameters exactly')
 
 #figures of the corner block, as for the pion chain (contour_maker.MAXIJ1543_FIGURE_SET): matplotlib-only
-#backend for every set, plus a 'paper' version of 'all' (no diagnostics text), corner package for each zone
-CORNER_FIGURES = ([('own', name, False) for name in CORNER_SETS] + [('own', 'all', True)]
-                  + [('corner', name, False) for name in ZONES])
+#backend for every set and corner package for each zone, each also in a 'paper' version (no diagnostics text,
+#'_paper' in the file name)
+CORNER_FIGURES = [(backend, name, paper) for paper in (False, True)
+                  for backend, names in (('own', CORNER_SETS), ('corner', ZONES)) for name in names]
 
 #figure labels and titles, in the style of the pion figures (contour_maker.maxij1543_labels_scales).
 #Velocities with the XSPEC vashift sign, widths in km/s (WIDTH_REF_KEV), line norms in 1e-5 ph/cm2/s
-#(negative = absorption); a doublet's norm is that of the line given, the other is tied at twice it
+#(negative = absorption). The doublets whose second line is tied at twice the norm of the first (S XVI Lya
+#p40 = 2 p37, Fe XXVI Lyb p53 = 2 p50, broad Fe XXVI Lya p67 = 2 p64) are shown as the sum of their two
+#lines, '(sum)': 3 x the norm (DOUBLET_SUM_FACTOR), or the sum of the two equivalent widths (CORNER_EW).
+#The 8.2955 keV line (p60) is Fe XXV He-gamma w (its y line, 8.2916 keV, is frozen at 0)
+DOUBLET_SUM_FACTOR = {37: 3., 50: 3., 64: 3.}
 PLOT_TITLES = {1: r'$N_{\rm H}^{\rm ISM}$', 3: 'PL norm', 74: r'$T_{\rm in}$', 75: 'disk norm',
                6: r'$\sigma_{\rm Fe\,XXVI}$', 13: r'$\sigma_{\rm Fe\,XXV}$', 36: r'$\sigma_{\rm S\,XVI}$',
                63: r'$\sigma_{\rm broad}$',
-               7: r'$N_{\rm XXVI\,Ly\alpha_2}$', 10: r'$N_{\rm XXVI\,Ly\alpha_1}$', 14: r'$N_{\rm XXV\,w}$',
-               18: r'$N_{\rm XXV\,y}$', 26: r'$N_{\rm XXV\,x}$', 33: r'$N_{\rm XXV\,He\beta}$',
-               50: r'$N_{\rm XXVI\,Ly\beta}$', 37: r'$N_{\rm S\,XVI\,Ly\alpha_2}$', 60: r'$N_{8.296}$',
-               64: r'$N_{\rm broad\,Ly\alpha_2}$', 70: r'$N_{6.660}$', 73: r'$N_{6.616}$'}
-PLOT_TITLES.update({key: r'$v_{%s}$' % zone[-1] for zone, keys in ZONES.items() for key in keys
-                    if key in VELOCITY_KEYS})
-PLOT_LABELS = dict(PLOT_TITLES)
-PLOT_LABELS.update({1: PLOT_TITLES[1] + r' ($10^{22}$ cm$^{-2}$)', 74: PLOT_TITLES[74] + ' (keV)'})
-PLOT_LABELS.update({key: PLOT_TITLES[key] + ' (km/s)' for key in VELOCITY_KEYS + WIDTH_KEYS})
-PLOT_LABELS.update({key: PLOT_TITLES[key] + r' ($10^{-5}$)' for key in NORM_KEYS})
+               7: r'$N_{\rm XXVI\,Ly\alpha_2}$', 10: r'$N_{\rm XXVI\,Ly\alpha_1}$',
+               14: r'$N_{\rm XXV\,He\alpha\,w}$', 18: r'$N_{\rm XXV\,He\alpha\,x}$', 26: r'$N_{\rm XXV\,He\alpha\,y}$',
+               33: r'$N_{\rm XXV\,He\beta\,w}$', 50: r'$N_{\rm XXVI\,Ly\beta}$ (sum)',
+               37: r'$N_{\rm S\,XVI\,Ly\alpha}$ (sum)', 60: r'$N_{\rm XXV\,He\gamma\,w}$',
+               64: r'$N_{\rm broad\,XXVI\,Ly\alpha}$ (sum)', 70: r'$N_{6.660}$', 73: r'$N_{6.616}$'}
+#velocities: v_1 for zone 1, v_broad (zone 2), v_S XVI (zone 3), and the Fe XXV He-gamma line's own
+#velocity in zone 1
+PLOT_TITLES.update({4: r'$v_1$', 61: r'$v_{\rm broad}$', 34: r'$v_{\rm S\,XVI}$', 54: r'$v_{\rm XXV\,He\gamma}$'})
+#units, in the axis labels and after the values of the diagonal titles (PL and disk norms: none written)
+PLOT_UNITS = {1: r'$10^{22}$ cm$^{-2}$', 74: 'keV'}
+PLOT_UNITS.update({key: 'km/s' for key in VELOCITY_KEYS + WIDTH_KEYS})
+PLOT_UNITS.update({key: r'$10^{-5}$ ph cm$^{-2}$ s$^{-1}$' for key in NORM_KEYS})
+PLOT_LABELS = {key: title + (' (%s)' % PLOT_UNITS[key] if key in PLOT_UNITS else '')
+               for key, title in PLOT_TITLES.items()}
 PLOT_SCALE = {key: C_KMS / energy for key, energy in WIDTH_REF_KEV.items()}
-PLOT_SCALE.update({key: 1e5 for key in NORM_KEYS})
+PLOT_SCALE.update({key: 1e5 * DOUBLET_SUM_FACTOR.get(key, 1.) for key in NORM_KEYS})
+#axis ranges in plotted units, for the S XVI velocity and width: both have a far tail (walker excursions,
+#see step 7) up to the prior edges (v -2803 to +2997 km/s, sigma up to 2860 km/s), while 99% of the samples
+#are within -135 to +663 km/s and below 1050 km/s. Over the full extent, the 30 bins of the plot are about
+#190 km/s wide for v_S XVI, wider than its 1 sigma (~150 km/s), and the one-bin smoothing spreads its 2D
+#contours across 0 although its 68% interval is 66-365 km/s. Outside these ranges: 0.47% (v) and 0.52%
+#(sigma) of the samples; the titles still come from all of them
+PLOT_RANGES = {34: (-700., 1100.), 36: (0., 1500.)}
+#widths: their prior edge at 0 is a physical bound, so their axes stop there (no hatched negative widths)
+CLIP_LIMIT_KEYS = list(WIDTH_KEYS)
+
+#one color per zone in the corner plots (CORNER_ZONE_COLORS): every parameter of a zone in the color of
+#the zone, the lines at fixed energy and the continuum in their own colors; a 2D panel of two parameters
+#of different colors is grey (contour_maker.MIXED_COLOR). Zone colors: the plasma shades of the
+#photoionization zones (comp_ratio_plot_MC.plot_comp_ratio_MC_MAXIJ1543), also used by the ratio plots
+#of this chain (comp_ratio_plot_MC.MAXIJ1543_EMPI_CURVES). The Fe XXV width 13, shared by zone 1 and the
+#fixed-energy lines, takes the zone 1 color
+CORNER_ZONE_COLORS = True
+ZONE_COLORS = {zone: to_hex(colormaps['plasma'](elem)) for zone, elem in (('zone1', 0.05), ('zone2', 0.55),
+                                                                          ('zone3', 0.82))}
+UNSHIFTED_COLOR, CONTINUUM_COLOR = '#2e8b57', '0.15'
+PARAM_COLORS = {}
+for zone, keys in ZONES.items():
+    for key in keys:
+        PARAM_COLORS.setdefault(key, ZONE_COLORS[zone])
+for key in UNSHIFTED_KEYS:
+    PARAM_COLORS.setdefault(key, UNSHIFTED_COLOR)
+for key in CONTINUUM_KEYS:
+    PARAM_COLORS.setdefault(key, CONTINUUM_COLOR)
+COLOR_NAMES = {r'zone 1: Fe XXV/XXVI ($v_1$), Fe XXV He$\gamma$ w ($v_{\rm XXV\,He\gamma}$)': ZONE_COLORS['zone1'],
+               r'zone 2: broad Fe XXVI ($v_{\rm broad}$)': ZONE_COLORS['zone2'],
+               r'zone 3: S XVI ($v_{\rm S\,XVI}$)': ZONE_COLORS['zone3'],
+               'fixed energy (6.660, 6.616 keV)': UNSHIFTED_COLOR,
+               'continuum': CONTINUUM_COLOR}
 
 #CORNER_EW: plot each free line norm as the equivalent width of its gaussian, in eV (negative =
 #absorption, as XSPEC eqwidth): norm / (powerlaw + diskbb photon flux density at the observed line
-#centre), per sample (contour_maker.gaussian_equivalent_widths; TBabs cancels). For a doublet, the EW
-#of the line in the label (the other one, tied at twice the norm, has about twice the EW). Needs
-#PyXspec in the plotting processes. File names get '_ew'.
+#centre), per sample (contour_maker.gaussian_equivalent_widths; TBabs cancels). For the doublets of
+#DOUBLET_SUM_FACTOR, the EW of the sum of the two lines (sum_linked: the line tied at twice the norm adds its
+#own EW, with the continuum at its own energy). Needs PyXspec in the plotting processes. File names get '_ew'.
 CORNER_EW = True
-#norm key -> velocity key of its zone (None: unshifted line)
-EW_LINES = {key: ([elem for elem in keys if elem in VELOCITY_KEYS] + [None])[0]
-            for keys in list(ZONES.values()) + [UNSHIFTED_KEYS] for key in keys if key in NORM_KEYS}
+#norm key -> key of the velocity shifting its line (None: unshifted line)
+EW_LINES = {key: velocity for velocity, keys in VELOCITY_GROUPS.items() for key in keys if key in NORM_KEYS}
+EW_LINES.update({key: None for key in UNSHIFTED_KEYS if key in NORM_KEYS})
 EW_TITLES = {key: PLOT_TITLES[key].replace('$N_', r'${\rm EW}_') for key in NORM_KEYS}
 EW_LABELS = {key: EW_TITLES[key] + ' (eV)' for key in NORM_KEYS}
+EW_UNITS = {key: 'eV' for key in NORM_KEYS}
 
-READ_ONLY = ('reassess', 'summary', 'corner', 'ew_check')
+READ_ONLY = ('reassess', 'summary', 'corner', 'ew_check', 'table_tex', 'table_extra')
 
 if WHAT not in READ_ONLY:
     import faulthandler; faulthandler.enable()
@@ -273,12 +357,25 @@ if WHAT == 'gw_prod':
 #   continuation 2 (seed 5002, 70000 asked): killed by a system shutdown after 14707 steps; trimmed the
 #       same way (untrimmed copy .fits.interrupted_cont2), recorded 'interrupted' -> 82825 steps per walker.
 #       Discard 4000: R-hat 1.007-1.016, 7 parameters still >= 1.01 (worst 7, 63, 64, 10, 61, 36)
-#   continuation 3 (seed 5003): 60000 steps, about 19 h at 0.023 s per walker-step -> 142825 in total.
-#       Max R-hat - 1 goes as about 1.25 / (thousands of steps after discard) on this chain (20k: 0.057,
-#       44k: 0.024, 64k: 0.019, 79k: 0.016), so about 0.009 is expected (R-hat is noisy: little margin).
-#       Check with WHAT='reassess' (DISCARD = 4000) and append again if needed.
-CONTINUE_SEED = 5003
-CONTINUE_STEPS = 70000
+#   continuation 3 (seed 5003, 70000 asked): stopped by hand after 39198 steps; trimmed the same way
+#       (untrimmed copy .fits.interrupted_cont3), recorded 'interrupted' -> 122023 steps per walker.
+#       Discard 4000: R-hat 1.0044-1.0105, 3 parameters still >= 1.01 (36 1.0105, 63 1.0103, 7 1.0101)
+#   continuation 4 (seed 5004, 40000 asked): stopped by hand after 15109 steps; trimmed the same way
+#       (untrimmed copy .fits.interrupted_cont4), recorded 'interrupted' -> 137132 steps per walker.
+#       CONVERGED, verdict OK with DISCARD = 5000 (promoted to the sidecar diagnostics 2026-10-31): R-hat
+#       1.0038-1.0094 (worst 36, 7, 63), bulk ESS >= 4890, tail ESS >= 4461, tau <= 1238 (107 tau after
+#       discard), walker tau ratio <= 9.78. Discard 4000 failed only the burn check (p7: 5 tau = 6137 > 6000).
+#   continuation 5 (seed 5005): 40000 steps, complete (0.0224 s per walker-step) -> 177132 steps per walker.
+#       Discard 5000 (2026-10-31): R-hat 1.0032-1.0078, bulk ESS >= 6318, tail ESS >= 5984, tau <= 1313 (131
+#       tau), medians within 0.014 sd of the 137k-step chain. Verdict WARN on one check only: walker tau ratio
+#       of p34 (S XVI velocity) 10.14 >= 10. Not a stuck walker: walker 29 (normal acceptance) made long
+#       excursions in a far tail of v_S XVI (0.7% of the samples: broad sigma ~1700 km/s, v up to the +3000
+#       km/s prior edge), mostly in the first half (ratio 12.2, second half 5.4). Without walker 29 no
+#       2.5-97.5% quantile of any parameter moves by more than 0.04 sd; only the 99.9% tail of v_S XVI does.
+#       If run again, continue_chain puts a whole-file WARN back in the sidecar: rerun WHAT='reassess'.
+#   continuation 6 (seed 5006): not needed.
+CONTINUE_SEED = 5006
+CONTINUE_STEPS = 40000
 if WHAT == 'gw_continue':
     from chain_runner import continue_chain
     continue_chain(CHAIN_FILE, steps_per_walker=CONTINUE_STEPS, priors=PRIORS, seed=CONTINUE_SEED,
@@ -337,8 +434,9 @@ if WHAT == 'summary':
 
 # 11. corner plots (CORNER_FIGURES) into CORNER_DIR, as <chain file name>_<set>[_split<k>][_paper]
 #_<backend>.png/.pdf: zones of linked velocity, pairs of zones, the unshifted lines, the continuum, all.
-#jeffreys parameters in log10. CORNER_SPLIT = k overlays k consecutive parts of the chain (stationarity
-#check; no paper figure then). 'all' (24 parameters) uses only the matplotlib backend: the corner package
+#jeffreys parameters in log10, colors per velocity zone (CORNER_ZONE_COLORS; the corner-package figures are
+#single zones, so single colors). CORNER_SPLIT = k overlays k consecutive parts of the chain (stationarity
+#check, one color per part; no paper figure then). 'all' (24 parameters) uses only the matplotlib backend: the corner package
 #needs several GB for a figure that size. One process per figure, as for the pion chain: the memory of
 #a large chain does not all come back between figures.
 #CORNER_FILE: the chain to plot. While a continuation runs, the chain file is being written: use its
@@ -354,16 +452,20 @@ if WHAT == 'corner':
         use_ew = CORNER_EW and any(key in NORM_KEYS for key in keys)
         tag = name + ('_split%d' % CORNER_SPLIT if CORNER_SPLIT else '') + ('_paper' if paper else '') \
             + ('_ew' if use_ew else '')
-        labels, titles, scale = dict(PLOT_LABELS), dict(PLOT_TITLES), dict(PLOT_SCALE)
+        labels, titles, scale, units = dict(PLOT_LABELS), dict(PLOT_TITLES), dict(PLOT_SCALE), dict(PLOT_UNITS)
         if use_ew:
             labels.update(EW_LABELS)
             titles.update(EW_TITLES)
+            units.update(EW_UNITS)
             scale = {key: val for key, val in scale.items() if key not in NORM_KEYS}
-        kw = dict(params=keys, labels=labels, titles=titles, scale=scale, discard=DISCARD,
+        kw = dict(params=keys, labels=labels, titles=titles, scale=scale, units=units, discard=DISCARD,
                   split=CORNER_SPLIT, paper=paper, backend=backend, panel_size=1.6 if len(keys) > 8 else 2.2,
-                  save=stem + '_' + tag)
+                  ranges={key: val for key, val in PLOT_RANGES.items() if key in keys},
+                  clip_limits=CLIP_LIMIT_KEYS, save=stem + '_' + tag)
+        if CORNER_ZONE_COLORS:
+            kw.update(param_colors=PARAM_COLORS, color_names=COLOR_NAMES)
         print('corner: %s, %s' % (tag, backend), flush=True)
-        derived = 'derived=gaussian_equivalent_widths(%r), ' % EW_LINES if use_ew else ''
+        derived = 'derived=gaussian_equivalent_widths(%r, sum_linked=True), ' % EW_LINES if use_ew else ''
         subprocess.run([sys.executable, '-c', 'from contour_maker import corner_chain, gaussian_equivalent_widths\n'
                         'corner_chain(%r, %s**%r)' % (CORNER_FILE, derived, kw)], cwd=POSTERIOR_DIR, check=True)
 
@@ -376,3 +478,131 @@ if WHAT == 'ew_check':
     subprocess.run([sys.executable, '-c', 'from contour_maker import compare_equivalent_widths\n'
                     'compare_equivalent_widths(%r, %r, n_samples=%d, discard=%d)'
                     % (CORNER_FILE, EW_LINES, EW_CHECK_SAMPLES, DISCARD)], cwd=POSTERIOR_DIR, check=True)
+
+# 13-14. parameter table of the paper (table_empi_MAXIJ1543.py; Resolve-NuSTAR block copied unchanged from Maxime's
+#table). Values: posterior medians with 16/84% quantiles of CHAIN_FILE after DISCARD; one-sided 68% limits when
+#the 68% interval reaches a prior edge (within TABLE_CONFIG['touch_frac'] of its width). The complexes are the
+#rows of the line block, in this order; consecutive complexes sharing a velocity (v) or width (sigma) key share
+#one multirow cell. Each 'lines' entry: (transition ID, norm key: free, or tied to a free norm). The lines with a
+#norm frozen at 0 in the xcm (Fe XXV z 6.6363, 7.872, 8.2916, 6.25 and 7.07 keV) are not in the table.
+#Delta C-stat: per complex (all its free norms at 0), and per TABLE_EXTRA_DC group (report only).
+#separate=True: the lines of the complex are separate transitions (not a doublet): EW and Delta C-stat per line.
+#width_home=True: a width shared by several groups of rows (13: Fe XXV, satellites) is quoted without mark and its
+#prior given in the group of this complex; elsewhere it is marked (footnote S). The stored results (JSONs) are
+#looked up by norm keys, so the order of the rows can change without recomputing
+TABLE_DIR = os.path.join(OUT_DIR, 'table')
+TABLE_FLUX_DRAWS = 1000
+TABLE_COMPLEXES = [
+    dict(name=(r'S\,\textsc{xvi}', r'Ly$\alpha$'), v=34, sigma=36, lines=[('1/2', 37), ('3/2', 40)]),
+    dict(name=('satellite', ''), v=None, sigma=13, lines=[('', 73)]),
+    dict(name=('satellite', ''), v=None, sigma=13, lines=[('', 70)]),
+    dict(name=(r'\Fexxv{}', r'He$\alpha$'), v=4, sigma=13, lines=[('y', 26), ('x', 18), ('w', 14)],
+         separate=True, width_home=True),
+    dict(name=(r'\Fexxv{}', r'He$\beta$'), v=4, sigma=13, lines=[('w', 33)]),
+    dict(name=(r'\Fexxvi{}', r'Ly$\alpha$'), v=4, sigma=6, lines=[('1/2', 7), ('3/2', 10)]),
+    dict(name=(r'\Fexxvi{}', r'Ly$\beta$'), v=4, sigma=6, lines=[('1/2', 50), ('3/2', 53)]),
+    dict(name=(r'\Fexxv{}', r'He$\gamma$'), v=54, sigma=13, lines=[('w', 60)]),
+    dict(name=(r'\Fexxvi{}', r'Ly$\alpha$ (broad)'), v=61, sigma=63, lines=[('1/2', 64), ('3/2', 67)])]
+if sorted(key for comp in TABLE_COMPLEXES for _, key in comp['lines'] if key in NORM_KEYS) != sorted(NORM_KEYS):
+    raise RuntimeError('TABLE_COMPLEXES must hold every free line norm once')
+TABLE_EXTRA_DC = {'Fe XXVI Lya 1/2 only': [7], 'Fe XXVI Lya 3/2 only': [10]}
+TABLE_CONFIG = dict(
+    touch_frac=0.05,
+    #False: norms and EWs negative for absorption (XSPEC convention, as the corner plots); True: positive
+    absorption_positive=False,
+    #errors needing at least this many decimals are written X.Xe-Y (kT_in: 3e-3)
+    sci_decimals=3,
+    #default uniform priors of the lines block, given in its title rows (raw XSPEC units: norm ph/cm2/s, v km/s, sigma
+    #keV); only the other priors are written in the rows. Every line norm must have the default
+    default_line_priors=dict(norm=(-1e-3, 0.), v=(-3000., 3000.), sigma=(0., 0.025)),
+    caption=r'\todo{TBD.} Parameters of the empirical MAXI J1543-564 models, derived from fitting the NuSTAR and'
+            r' Resolve spectra simultaneously and the Resolve spectrum individually.\\',
+    #N_LINES: replaced by the number of gaussians (table rows)
+    lines_title=r'Resolve-only spectral lines (N_LINES \texttt{gaussians})',
+    #sig_digits: significant digits of the smaller error of the continuum values (the lines: Particle Data Group rule)
+    continuum=dict(title=r'Resolve-only continuum in line-fitting \texttt{(TBabs(diskbb+powerlaw))}', gamma=3.5,
+                   pl_unit='', disk_unit='', sig_digits=1),
+    #Maxime's footnote (2026-11-15)
+    footnote=r'''\todo{UPDATE}
+$\star$ computed from the full model.\\
+Resolve-only: absorbed 2--10\,keV flux of the source model, median and 16--84\% quantiles computed from the posterior.\\
+$\dagger$ frozen or at the limit of the parameter space.\\
+$\ddagger$ does not include the correction of \todo{update} +22 \kmps{} due to the relative motion of Earth in the
+Solar System on the date of the observation.\\
+$^\diamond$ Significance computed from Monte-Carlo simulations to consider the look elsewhere effect. See the main text for details.
+$^\S$ linked to that of the \Fexxv{} He$\alpha$ complex.\\
+ the EW,$\Delta$C-stat and significance are computed for the sum of both H-like transitions whenever their normalisation is tied (to a 2-1 ratio). 
+''')
+TABLE_CHAIN_JSON = os.path.join(TABLE_DIR, 'MAXIJ1543_empi_table_chain.json')
+TABLE_FIT_JSON = os.path.join(TABLE_DIR, 'MAXIJ1543_empi_table_fit.json')
+if WHAT == 'table':
+    import json
+    from table_empi_MAXIJ1543 import fit_part
+    os.makedirs(TABLE_DIR, exist_ok=True)
+    print('table: chain part (own process: equivalent widths need an empty XSPEC session)', flush=True)
+    subprocess.run([sys.executable, '-c', 'from table_empi_MAXIJ1543 import chain_part\n'
+                    'chain_part(%r, %d, %r, %r, n_flux_draws=%d)'
+                    % (CHAIN_FILE, DISCARD, TABLE_COMPLEXES, TABLE_CHAIN_JSON, TABLE_FLUX_DRAWS)],
+                   cwd=POSTERIOR_DIR, check=True)
+    print('table: fit part (this session, at the best fit of step 4)', flush=True)
+    fit_part(TABLE_CHAIN_JSON, TABLE_COMPLEXES, TABLE_EXTRA_DC, VELOCITY_GROUPS, TABLE_FIT_JSON)
+    check_preserved()
+if WHAT in ('table', 'table_tex'):
+    import json
+    from table_empi_MAXIJ1543 import build_table
+    with open(TABLE_CHAIN_JSON) as f:
+        table_chain = json.load(f)
+    with open(TABLE_FIT_JSON) as f:
+        table_fit = json.load(f)
+    with open(CHAIN_FILE[:-5] + '.json') as f:
+        TABLE_CONFIG['table'] = {str(row['key']): row for row in json.load(f)['parameters']}
+    TABLE_CONFIG['complexes'] = TABLE_COMPLEXES
+    latex, report = build_table(table_chain, table_fit, TABLE_CONFIG)
+    for path, text in ((os.path.join(TABLE_DIR, 'MAXIJ1543_empi_table.tex'), latex),
+                       (os.path.join(TABLE_DIR, 'MAXIJ1543_empi_table_report.txt'), '\n'.join(report) + '\n')):
+        with open(path, 'w') as f:
+            f.write(text)
+        print('written %s' % path)
+    print('\n'.join(report))
+    print(latex)
+
+# 15. extra quantities (table_empi_MAXIJ1543.extra_part): 1, 2, 3 sigma = Gaussian-equivalent two-sided quantiles
+#(15.87/84.13, 2.28/97.72, 0.135/99.865%) of the 1D marginals, medians as centres. EW entries: 'p<key>' = the line of
+#free norm <key>, 'p<tied key>' = the line tied to it (doublet partner, 2 x its norm), 'p<key>+tied' = both;
+#EXTRA_SUMS adds sums of entries (the narrow Fe XXVI Ly-alpha doublet has two free norms, 7 and 10)
+EXTRA_SUMS = {'p7+p10': ('p7', 'p10')}
+#narrow Fe XXVI: Ly-alpha 1/2 / 3/2 (6.952 / 6.973 keV), Ly-beta (sum of 1/2, 3/2) / Ly-alpha (sum)
+EXTRA_RATIOS = {'XXVI Lya1/2 / Lya3/2 (narrow)': (('p7',), ('p10',)),
+                'XXVI Lyb(sum) / Lya(sum) (narrow)': (('p50+tied',), ('p7', 'p10'))}
+#narrow Fe XXV (13) and Fe XXVI (6) widths; velocities of the broad, redshifted Fe XXVI Ly-alpha component (61),
+#of the main (zone 1) Fe XXV/XXVI absorber (4: Hea, Heb, Lya, Lyb), of the Fe XXV He-gamma line (54) and of
+#S XVI Ly-alpha (34, with its width 36)
+EXTRA_WIDTHS = {13: WIDTH_REF_KEV[13], 6: WIDTH_REF_KEV[6], 36: WIDTH_REF_KEV[36]}
+EXTRA_VELOCITIES = [61, 4, 54, 34]
+EXTRA_LABELS = {'p26': 'Fe XXV Hea y (6.6676)', 'p18': 'Fe XXV Hea x (6.6823)', 'p14': 'Fe XXV Hea w (6.7004)',
+                'p33': 'Fe XXV Heb w (7.881)', 'p60': 'Fe XXV Heg w (8.2955)',
+                'p7': 'Fe XXVI Lya 1/2 (6.952)', 'p10': 'Fe XXVI Lya 3/2 (6.9732)', 'p7+p10': 'Fe XXVI Lya sum',
+                'p50': 'Fe XXVI Lyb 1/2 (8.2464)', 'p53': 'Fe XXVI Lyb 3/2 (8.2527, tied)', 'p50+tied': 'Fe XXVI Lyb sum',
+                'p64': 'broad Fe XXVI Lya 1/2 (6.952)', 'p67': 'broad Fe XXVI Lya 3/2 (tied)',
+                'p64+tied': 'broad Fe XXVI Lya sum',
+                'p37': 'S XVI Lya 1/2 (2.6197)', 'p40': 'S XVI Lya 3/2 (2.6227, tied)', 'p37+tied': 'S XVI Lya sum',
+                'p73': 'fixed 6.6157', 'p70': 'fixed 6.660',
+                'p13 (eV)': 'sigma Fe XXV narrow (p13)', 'p13 (km/s)': 'sigma Fe XXV narrow (p13)',
+                'p6 (eV)': 'sigma Fe XXVI narrow (p6)', 'p6 (km/s)': 'sigma Fe XXVI narrow (p6)',
+                'p61': 'v broad Fe XXVI (p61)', 'p4': 'v main Fe XXV/XXVI, zone 1 (p4)',
+                'p54': 'v Fe XXV Heg (p54)', 'p34': 'v S XVI Lya (p34)',
+                'p36 (eV)': 'sigma S XVI (p36)', 'p36 (km/s)': 'sigma S XVI (p36)'}
+EXTRA_JSON = os.path.join(TABLE_DIR, 'MAXIJ1543_empi_extra.json')
+if WHAT == 'table_extra':
+    import json
+    from table_empi_MAXIJ1543 import extra_report
+    os.makedirs(TABLE_DIR, exist_ok=True)
+    subprocess.run([sys.executable, '-c', 'from table_empi_MAXIJ1543 import extra_part\n'
+                    'extra_part(%r, %d, %r, %r, %r, %r, %r, %r)'
+                    % (CHAIN_FILE, DISCARD, EXTRA_JSON, EW_LINES, EXTRA_SUMS, EXTRA_RATIOS, EXTRA_WIDTHS,
+                       EXTRA_VELOCITIES)], cwd=POSTERIOR_DIR, check=True)
+    with open(EXTRA_JSON) as f:
+        report = extra_report(json.load(f), EXTRA_LABELS)
+    with open(EXTRA_JSON.replace('.json', '_report.txt'), 'w') as f:
+        f.write('\n'.join(report) + '\n')
+    print('\n'.join(report))

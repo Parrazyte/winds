@@ -30,6 +30,7 @@ import secrets
 import re
 
 import numpy as np
+from matplotlib import colormaps
 from tqdm import tqdm
 
 from xspec import _pyXspec
@@ -38,7 +39,7 @@ from comp_ratio.comp_ratio_plots import _ener_slice, _sum_addcomps, _plot_ratios
 
 #posterior/ is not a package: its modules import each other by plain name (same as chain_runner.py)
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'posterior'))
-from contour_maker import load_chain, find_sidecar, uniform_prior_weights
+from contour_maker import load_chain, find_sidecar, uniform_prior_weights, jeffreys_keys, maxij1543_chain_uniform
 
 
 def load_draws(chain_file, n_draws=1000, discard=0, thin=1, draw_mode='random', seed=None, uniform_prior_keys=None):
@@ -61,6 +62,8 @@ def load_draws(chain_file, n_draws=1000, discard=0, thin=1, draw_mode='random', 
         with probabilities proportional to the weights, so that they are unweighted samples of the new posterior
         (and need no change downstream). The likelihood is not used in the weights (unlike the Delta-C weights
         of Kammoun et al.): only the ratio of the priors changes.
+        Keys whose chain prior is uniform already are skipped (contour_maker.jeffreys_keys): with none left there
+        is no reweighting and the returned uniform_prior_keys is None.
         Valid if the old samples cover the region the new posterior favours: the effective sample size of the
         weights (Kish, (sum w)^2 / sum w^2) is printed and returned. A few percent of the retained samples or less
         means the new prior needs its own chain. Requires draw_mode='random'.
@@ -87,6 +90,11 @@ def load_draws(chain_file, n_draws=1000, discard=0, thin=1, draw_mode='random', 
 
     weights = None
     weight_ess = None
+    if uniform_prior_keys:
+        #only the parameters sampled with a jeffreys prior: the others are uniform already (a chain run
+        #with uniform priors then needs no reweighting)
+        uniform_prior_keys = jeffreys_keys({str(row['key']): row for row in sidecar['parameters']},
+                                           uniform_prior_keys)
     if uniform_prior_keys:
         if draw_mode != 'random':
             raise ValueError('load_draws: uniform_prior_keys requires draw_mode="random"')
@@ -132,14 +140,18 @@ def full_parameter_vectors(draws):
     '''
     Values of all the parameters of the chain model (frozen and linked ones included) for each draw, from the
     sidecar parameter table (chain start values) and the drawn free parameters.
-    Links must be simple ("= p<n>"), which is what chain_runner models use.
+    Only the unnamed (source) model: the parameters of named models (keys like "nxb1:5", e.g. a background model)
+    are left out, and must all be frozen. Links must be "= p<n>", optionally times or divided by a number
+    ("= p37*2.0"), which is what chain_runner models use.
 
-    Returns (n_draws, n_parameters) array, column i is parameter i+1
+    Returns (n_draws, n_parameters) array, column i is parameter i+1 of the unnamed model
     '''
 
-    table = sorted(draws['sidecar']['parameters'], key=lambda row: row['key'])
-    if any(not isinstance(row['key'], int) for row in table):
-        raise NotImplementedError('full_parameter_vectors: named models (keys like "src:1") are not supported')
+    if any(not isinstance(key, (int, np.integer)) for key in draws['keys']):
+        raise NotImplementedError('full_parameter_vectors: free parameters of named models (keys like "src:1") '
+                                  'are not supported')
+    table = sorted((row for row in draws['sidecar']['parameters'] if isinstance(row['key'], int)),
+                   key=lambda row: row['key'])
 
     vectors = np.tile([row['value'] for row in table], (len(draws['samples']), 1)).astype(float)
     vectors[:, np.array(draws['keys'])-1] = draws['samples']
@@ -147,11 +159,17 @@ def full_parameter_vectors(draws):
     for row in table:
         if row['link'] == '':
             continue
-        link_match = re.fullmatch(r'=\s*p?(\d+)', row['link'].strip())
+        link_match = re.fullmatch(r'=\s*p?(\d+)\s*(?:([*/])\s*([-+0-9.eE]+))?', row['link'].strip())
         if link_match is None:
             raise NotImplementedError('full_parameter_vectors: parameter %d has a link expression (%s), only '
-                                      '"= p<n>" links are supported' % (row['key'], row['link']))
-        vectors[:, row['key']-1] = vectors[:, int(link_match.group(1))-1]
+                                      '"= p<n>" links, optionally "* <number>" or "/ <number>", are supported'
+                                      % (row['key'], row['link']))
+        target, op, factor = link_match.groups()
+        vectors[:, row['key']-1] = vectors[:, int(target)-1]
+        if op == '*':
+            vectors[:, row['key']-1] *= float(factor)
+        elif op == '/':
+            vectors[:, row['key']-1] /= float(factor)
 
     return vectors
 
@@ -195,21 +213,24 @@ def keep_components(keep):
     return kept_pars
 
 
-def _set_parameters(par_map, vector):
+def _set_parameters(par_map, vector, overrides=None):
     '''
     Sets the parameters of the current model from a full chain-model parameter vector.
     par_map[j-1] is the chain-model index of parameter j. Linked parameters are left to XSPEC
+    overrides: None or {loaded-model index: value} replacing some of them (e.g. zeroed norms), in the same call:
+    each setPars call recomputes the model (0.14 s for the 60000-bin Resolve grid)
     '''
 
     model = AllModels(1)
-    model.setPars({j: vector[i_chain-1] for j, i_chain in enumerate(par_map, start=1) if model(j).link == ''})
+    values = {j: vector[i_chain-1] for j, i_chain in enumerate(par_map, start=1) if model(j).link == ''}
+    model.setPars({**values, **(overrides or {})})
 
 
 def plot_comp_ratio_MC(cont_addcomps, other_addcomps, ener_low, ener_high,
                        plot_type='eemo',
                        ylims=None,
                        cont_addcomps_xcm='', other_addcomps_xcm=None,
-                       other_addcomps_labels=None, other_addcomps_colors=None, figsize=(10, 5),
+                       other_addcomps_labels=None, other_addcomps_colors=None, figsize=(14, 6),
                        other_addcomps_type=None, other_addcomps_alpha=None, other_addcomps_ls=None,
                        plot_transi=True, minor_locator=10, ylabel_prefix='', manual_bbox=False,
                        set_ener_str=None, set_ener_xrism=False, ylog=True, ax=None, plot_transi_kwargs=None,
@@ -219,7 +240,8 @@ def plot_comp_ratio_MC(cont_addcomps, other_addcomps, ener_low, ener_high,
                        center='bestfit',
                        combined_index=None, plot_combined_band=False, draws_cache=None, uniform_prior_keys=None,
                        other_addcomps_lw=None, transi_lw=None, legend_loc=None, transi_alternate=True,
-                       ener_show=None):
+                       ener_show=None, cont_zeropars=None, other_zeropars=None, drop_models=None,
+                       legend_order=None):
 
     '''
     plot_comp_ratio with credible bands from an MCMC chain, and components selected by name.
@@ -240,6 +262,17 @@ def plot_comp_ratio_MC(cont_addcomps, other_addcomps, ener_low, ener_high,
         names, as for cont_keepcomps. Requires an xcm (chain_file, or cont_addcomps_xcm/other_addcomps_xcm),
         since the components are deleted from the loaded model
         Multiplicative components wrapping everything (e.g. TBabs) can be kept everywhere: they cancel in the ratios
+    cont_zeropars, other_zeropars: None, or (for other_zeropars, one element per element of other_addcomps, each None
+        or) a list of parameter indices of the chain model (the full model, before any deletion) set to 0 in that
+        curve's model, at the best fit and for every draw, after the other parameters are set. E.g. the norms of the
+        lines that a curve leaves out: unlike *_keepcomps (XSPEC delcomp), this works for lines inside a
+        convolution group such as vashift(gaussian + gaussian), whose additive components delcomp cannot all remove.
+        Zeroed parameters cannot be linked (zero the parameter they are linked to). Requires an xcm, as *_keepcomps
+    cont_addcomps, other_addcomps elements: also 'model', the total model of that curve's model (Plot.model, which
+        needs no additive component: Plot.add is then off for that model when no curve of it needs components,
+        which is much faster for a folded plot of a model with many components, each folded separately)
+    drop_models: None, or names of model sources (e.g. ['nxb1'], a background model on another response) removed
+        after each xcm restore, so that the curves of the spectrum contain the source model only
 
     n_draws, discard, thin, draw_mode, seed: parameter draws, see load_draws
 
@@ -265,6 +298,9 @@ def plot_comp_ratio_MC(cont_addcomps, other_addcomps, ener_low, ener_high,
     ener_show: None or (low, high) inside [ener_low, ener_high]: x range of the plot (and of the transition labels).
         The curves are still computed (or read from the cache) on ener_low-ener_high, so a sub-range of a cached
         range only redraws
+
+    legend_order: None (order of other_addcomps) or indices of other_addcomps in the order of their legend entries.
+        Drawing only: unlike the order of other_addcomps, it is not part of the draws_cache settings
 
     Returns (fig, ax, results), results a dict with x, cont_best, cont_draws, other_best, other_draws (lists,
     None for placeholder elements), ratio_center, ratio_bands, and draw_info (sample_idx, n_retained, seed, keys,
@@ -319,12 +355,23 @@ def plot_comp_ratio_MC(cont_addcomps, other_addcomps, ener_low, ener_high,
                 raise ValueError('plot_comp_ratio_MC: several other_addcomps_xcm require a separate cont_addcomps_xcm')
         cont_xcm = cont_addcomps_xcm if cont_addcomps_xcm != '' else comps_xcm[0]
 
-    cont_source = (cont_xcm, None if cont_keepcomps is None else tuple(cont_keepcomps))
-    comps_source = [(elem_xcm, None if elem_keep is None else tuple(elem_keep))
-                    for elem_xcm, elem_keep in zip(comps_xcm, other_keep_use)]
-    for elem_xcm, elem_keep in [cont_source]+comps_source:
-        if elem_xcm is None and elem_keep is not None:
-            raise ValueError('plot_comp_ratio_MC: *_keepcomps needs an xcm (the current model would be modified)')
+    other_zero_use = [None]*n_comps if other_zeropars is None else list(other_zeropars)
+    if len(other_zero_use) != n_comps:
+        raise ValueError('plot_comp_ratio_MC: %d other_zeropars for %d other_addcomps' % (len(other_zero_use), n_comps))
+
+    def model_source(elem_xcm, elem_keep, elem_zero):
+        #(xcm, kept components[, zeroed parameters]): the third element only when used, so that the cache keys of
+        #the curves made before the option stay the same
+        source = (elem_xcm, None if elem_keep is None else tuple(elem_keep))
+        return source + (tuple(sorted(int(elem) for elem in elem_zero)),) if elem_zero else source
+
+    cont_source = model_source(cont_xcm, cont_keepcomps, cont_zeropars)
+    comps_source = [model_source(elem_xcm, elem_keep, elem_zero)
+                    for elem_xcm, elem_keep, elem_zero in zip(comps_xcm, other_keep_use, other_zero_use)]
+    for source in [cont_source]+comps_source:
+        if source[0] is None and (source[1] is not None or len(source) > 2):
+            raise ValueError('plot_comp_ratio_MC: *_keepcomps and *_zeropars need an xcm (the current model would be '
+                             'modified)')
 
     settings = json.dumps({'chain_file': chain_file, 'chain_size': None if chain_file is None else
                            [os.path.getsize(elem) for elem in ([chain_file] if isinstance(chain_file, str)
@@ -335,8 +382,9 @@ def plot_comp_ratio_MC(cont_addcomps, other_addcomps, ener_low, ener_high,
                            'cont_source': cont_source, 'comps_source': comps_source, 'plot_type': plot_type,
                            #floats: (2, 3) and (2., 3.) use the same cache
                            'set_ener': [set_ener_str, set_ener_xrism], 'ener': [float(ener_low), float(ener_high)],
-                           #only when set, so that caches made before this option stay valid
-                           **({} if not uniform_prior_keys else {'uniform_prior_keys': list(uniform_prior_keys)})},
+                           #only when set, so that caches made before these options stay valid
+                           **({} if not uniform_prior_keys else {'uniform_prior_keys': list(uniform_prior_keys)}),
+                           **({} if not drop_models else {'drop_models': list(drop_models)})},
                           default=str, sort_keys=True)
 
     curves = None
@@ -353,7 +401,7 @@ def plot_comp_ratio_MC(cont_addcomps, other_addcomps, ener_low, ener_high,
             load_draws(chain_file, n_draws=n_draws, discard=discard, thin=thin, draw_mode=draw_mode, seed=seed,
                        uniform_prior_keys=uniform_prior_keys)
         curves = _compute_curves(cont_addcomps, other_addcomps, ener_low, ener_high, plot_type, cont_source,
-                                 comps_source, set_ener_str, set_ener_xrism, draws, run_dir)
+                                 comps_source, set_ener_str, set_ener_xrism, draws, run_dir, drop_models)
         if draws is not None:
             curves['draw_info'] = {elem: draws[elem] for elem in ('sample_idx', 'n_retained', 'seed', 'keys',
                                                                   'uniform_prior_keys', 'weight_ess')}
@@ -394,7 +442,7 @@ def plot_comp_ratio_MC(cont_addcomps, other_addcomps, ener_low, ener_high,
                                 other_addcomps_alpha, other_addcomps_ls, plot_transi, minor_locator, ylabel_prefix,
                                 manual_bbox, ylog, ax, plot_transi_kwargs, bands=ratio_bands, band_alpha=band_alphas,
                                 other_addcomps_lw=other_addcomps_lw, transi_lw=transi_lw, legend_loc=legend_loc,
-                                transi_alternate=transi_alternate)
+                                transi_alternate=transi_alternate, legend_order=legend_order)
 
     results = dict(curves, ratio_center=ratio_center, ratio_bands=ratio_bands, conf_level=conf_levels,
                    band_type=band_type, center=center)
@@ -403,17 +451,27 @@ def plot_comp_ratio_MC(cont_addcomps, other_addcomps, ener_low, ener_high,
 
 
 def _compute_curves(cont_addcomps, other_addcomps, ener_low, ener_high, plot_type, cont_source, comps_source,
-                    set_ener_str, set_ener_xrism, draws, run_dir):
+                    set_ener_str, set_ener_xrism, draws, run_dir, drop_models=None):
     '''
     Best-fit and per-draw curves (restricted to the plotted energy range) of the continuum and of each element
-    of other_addcomps. Each distinct model source (xcm, kept components) is loaded once, then all the draws are
-    evaluated in it. See plot_comp_ratio_MC for the arguments
+    of other_addcomps. Each distinct model source (xcm, kept components[, zeroed parameters]) is loaded once, then
+    all the draws are evaluated in it. See plot_comp_ratio_MC for the arguments
     '''
 
     vectors = None if draws is None else full_parameter_vectors(draws)
 
     def addcomp_ids(elem):
         return [elem] if isinstance(elem, (int, np.integer)) else elem
+
+    def zero_parameters(par_map, zero, desc):
+        #{loaded-model index: 0} for the chain-model indices in zero
+        zero_local = {j: 0. for j, i_chain in enumerate(par_map, start=1) if i_chain in zero}
+        missing = sorted(set(zero) - set(par_map))
+        linked = [j for j in zero_local if AllModels(1)(j).link != '']
+        if missing or linked:
+            raise ValueError('plot_comp_ratio_MC: zeroed parameters of %s: %s not in the model, %s linked'
+                             % (desc, missing, [par_map[j-1] for j in linked]))
+        return zero_local
 
     cwd_orig = os.getcwd()
     prev_plot_add = Plot.add
@@ -427,15 +485,25 @@ def _compute_curves(cont_addcomps, other_addcomps, ener_low, ener_high, plot_typ
             os.chdir(run_dir)
 
         for source in dict.fromkeys([cont_source]+comps_source):
-            elem_xcm, elem_keep = source
+            elem_xcm, elem_keep = source[:2]
+            elem_zero = source[2] if len(source) > 2 else ()
             desc = ('the current model' if elem_xcm is None else elem_xcm) + \
-                   ('' if elem_keep is None else ' (keeping %s)' % list(elem_keep))
+                   ('' if elem_keep is None else ' (keeping %s)' % list(elem_keep)) + \
+                   ('' if not elem_zero else ' (parameters %s at 0)' % list(elem_zero))
 
             if elem_xcm is not None:
                 Xset.restore(elem_xcm)
+                for elem_name in drop_models or []:
+                    #AllModels -= elem_name, without making AllModels a local name of this function
+                    AllModels.__isub__(elem_name)
+                if drop_models and any(elem in AllModels.sources.values() for elem in drop_models):
+                    raise RuntimeError('plot_comp_ratio_MC: could not remove the models %s' % list(drop_models))
 
             #chain-model index of each parameter of the loaded model
             par_map = list(range(1, AllModels(1).nParameters+1)) if elem_keep is None else keep_components(elem_keep)
+            zero_local = zero_parameters(par_map, elem_zero, desc) if elem_zero else {}
+            if zero_local:
+                AllModels(1).setPars(zero_local)
 
             if vectors is not None and elem_keep is None and len(par_map) != vectors.shape[1]:
                 raise RuntimeError('the model of %s has %d parameters, the chain sidecar %d'
@@ -450,6 +518,9 @@ def _compute_curves(cont_addcomps, other_addcomps, ener_low, ener_high, plot_typ
                 targets.append(('cont', cont_addcomps))
             targets += [(i_comp, addcomp_ids(elem)) for i_comp, elem in enumerate(other_addcomps)
                         if elem is not None and comps_source[i_comp] == source]
+            #additive components only when a curve of this model needs them: each one is evaluated (and folded) in
+            #addition to the model
+            Plot.add = any(not isinstance(ids, str) for target, ids in targets)
 
             Plot(plot_type)
             x_curr = np.array(Plot.x(1))
@@ -469,7 +540,7 @@ def _compute_curves(cont_addcomps, other_addcomps, ener_low, ener_high, plot_typ
                 Xset.chatter, Xset.logChatter = 0, 0
                 draw_vals = {target: np.empty((len(vectors), len(curves['x']))) for target, ids in targets}
                 for i_draw, vector in enumerate(tqdm(vectors, desc=os.path.basename(desc))):
-                    _set_parameters(par_map, vector)
+                    _set_parameters(par_map, vector, zero_local)
                     Plot(plot_type)
                     for target, ids in targets:
                         draw_vals[target][i_draw] = _sum_addcomps(ids, x_sel, desc)
@@ -497,7 +568,7 @@ def _compute_curves(cont_addcomps, other_addcomps, ener_low, ener_high, plot_typ
 
 
 def plot_comp_ratio_MC_broken(ener_ranges, ener_ranges_show=None, axis_stretch=None, panel_kwargs=None,
-                              legend_panel=0, figsize=(10, 5), margins=None, wspace=0.05, d=0.008, xlabel_pad=22,
+                              legend_panel=0, figsize=(14, 6), margins=None, wspace=0.05, d=0.008, xlabel_pad=22,
                               xtick_base=None, tight_pad=0.3, panel_func=None, **kwargs):
     '''
     plot_comp_ratio_MC on several energy ranges, side by side on one broken x axis (brokenaxes library).
@@ -603,7 +674,38 @@ def plot_comp_ratio_MC_broken(ener_ranges, ener_ranges_show=None, axis_stretch=N
     return fig, bax, results
 
 
-def plot_comp_ratio_MC_MAXIJ1543(n_draws=5000, uniform_priors=True, folded=False,
+def _legend_position(legend_bbox, legend_loc, show_low, show_high):
+    '''
+    Legend position of the MAXI J1543 shortcuts. legend_bbox 'FeKa_FeXXVz' or a pair of fitting_tools.lines_e_dict
+    names: point at the bottom of the panel (axis fraction), horizontally halfway between their energies; if the
+    shown range does not contain both energies, (None, None): matplotlib's automatic placement. Other values are
+    returned unchanged. Returns (legend_bbox, legend_loc)
+    '''
+
+    if isinstance(legend_bbox, str) and legend_bbox == 'FeKa_FeXXVz':
+        legend_bbox = ('FeKa1p3em', 'FeKa25Zabs')
+    if isinstance(legend_bbox, (tuple, list)) and all(isinstance(elem, str) for elem in legend_bbox):
+        from fitting_tools import lines_e_dict
+        ener_ref = [lines_e_dict[elem][0] for elem in legend_bbox]
+        if show_low <= min(ener_ref) and max(ener_ref) <= show_high:
+            legend_bbox = ((np.mean(ener_ref) - show_low) / (show_high - show_low), 0.)
+        else:
+            legend_bbox, legend_loc = None, None
+    return legend_bbox, legend_loc
+
+
+#chains of the MAXI J1543 pion shortcuts: (chain file, discard, thin). 'coarse': the final long all-free chain (40 x
+#197000 steps, discard of its OK verdict). 'fine': the fine zone-1 chain (posterior_pion_MAXIJ1543.py steps 14-16,
+#sampled with uniform priors on Omega and the three v_rms), discard of its zone-3 mode-weight check (step 17); thin 50
+#keeps about as many samples to draw from as the coarse chain's thin 10
+MAXIJ1543_PION_CHAINS = {
+    'coarse': ('/run/media/parrazyte/crucial_SSD/Observ/BHLMXB/XRISM/MAXIJ1543-564/photo/pion/posterior/'
+               'MAXIJ1543_3pion_all_free_long.fits', 10000, 10),
+    'fine': ('/run/media/parrazyte/crucial_SSD/Observ/BHLMXB/XRISM/MAXIJ1543-564/photo/pion_runs/reduced_tables/'
+             'posterior/MAXIJ1543_3pion_fine_long.fits', 200000, 50)}
+
+
+def plot_comp_ratio_MC_MAXIJ1543(n_draws=5000, uniform_priors=True, folded=True, chain='coarse',
                                  ener_range=(6.38, 7.13),
                                  ylog=True, ylims=(0.,1.0),
                                  conf_level=(0.68, 0.95), band_alpha=(0.3, 0.15), lw=None, transi_lw=None,
@@ -628,7 +730,8 @@ def plot_comp_ratio_MC_MAXIJ1543(n_draws=5000, uniform_priors=True, folded=False
         127 -> 134 km/s, of pion_abs_4 650 -> 686 km/s, Nh of pion_abs_3 7.0 -> 7.3 and of pion_abs_4 4.5 -> 4.2
         (all < 0.3 sigma), weight ESS fraction 0.50 -> 0.45. False = the jeffreys priors of the chain
 
-    folded: False = unfolded model ratios (plot_type 'eemo': the intrinsic model on the 0.5 eV grid, unresolved
+    folded: True by default since 2026-11-15 (the unfolded figures are not used; their computation cost about 26 min
+        per 5000-draw range). False = unfolded model ratios (plot_type 'eemo': the intrinsic model on the 0.5 eV grid, unresolved
         lines appear with their intrinsic depth). True = ratios of the components folded through the Resolve
         response (plot_type 'data': what the instrument sees, lines broadened by the line-spread function, so the
         bands reflect what the data can distinguish). Both are unabsorbed: TBabs is removed from every curve.
@@ -662,6 +765,10 @@ def plot_comp_ratio_MC_MAXIJ1543(n_draws=5000, uniform_priors=True, folded=False
     (pion_abs_3) blue, zone 2 (pion_abs_4) red, zone 3 (pion_abs) orange; the zone 1 emission (pion_emit) dark grey
     (its bands look light grey). Best fits of the components dashed, combined model dotted black, without bands.
 
+    chain: 'coarse' (default) or 'fine', see MAXIJ1543_PION_CHAINS. The model is each chain's own best-fit xcm. The
+        caches are written next to the chain; the fine chain was sampled with uniform priors already, so it needs
+        uniform_priors=True (no reweighting is done) and is not available with the jeffreys priors
+
     Memory: reading the final chain (7.88M rows, 1.13 GB) peaks at about 3.4 GB on top of the XSPEC session with
     the pion tables (measured 2026-10-25 in contour_maker). thin=10 keeps 748,000 samples to draw from (tau 1540
     steps, so still about 150 per autocorrelation time) and avoids a further 1 GB copy of the full chain.
@@ -671,8 +778,11 @@ def plot_comp_ratio_MC_MAXIJ1543(n_draws=5000, uniform_priors=True, folded=False
 
     from matplotlib import colormaps
 
-    posterior_dir = '/run/media/parrazyte/crucial_SSD/Observ/BHLMXB/XRISM/MAXIJ1543-564/photo/pion/posterior'
-    chain_name = 'MAXIJ1543_3pion_all_free_long.fits'
+    chain_file, discard, thin = MAXIJ1543_PION_CHAINS[chain]
+    if chain == 'fine' and not uniform_priors:
+        raise ValueError('plot_comp_ratio_MC_MAXIJ1543: the fine chain was sampled with uniform priors, use '
+                         'uniform_priors=True')
+    posterior_dir, chain_name = os.path.split(chain_file)
 
     #TBabs multiplies every component, so it cancels in all the ratios: removed everywhere (including the
     #combined and emission elements, which would otherwise keep it while the continuum does not)
@@ -695,21 +805,13 @@ def plot_comp_ratio_MC_MAXIJ1543(n_draws=5000, uniform_priors=True, folded=False
     band_tag = '' if tuple(ener_range) == (6.38, 7.13) else '_%g-%gkeV' % (ener_low, ener_high)
     show_tag = '' if (show_low, show_high) == (6.38, 7.13) else '_%g-%gkeV' % (show_low, show_high)
 
-    if isinstance(legend_bbox, str) and legend_bbox == 'FeKa_FeXXVz':
-        legend_bbox = ('FeKa1p3em', 'FeKa25Zabs')
-    if isinstance(legend_bbox, (tuple, list)) and all(isinstance(elem, str) for elem in legend_bbox):
-        from fitting_tools import lines_e_dict
-        ener_ref = [lines_e_dict[elem][0] for elem in legend_bbox]
-        if show_low <= min(ener_ref) and max(ener_ref) <= show_high:
-            legend_bbox = ((np.mean(ener_ref) - show_low) / (show_high - show_low), 0.)
-        else:
-            legend_bbox, legend_loc = None, None
+    legend_bbox, legend_loc = _legend_position(legend_bbox, legend_loc, show_low, show_high)
 
     fig, ax, results = plot_comp_ratio_MC(
         [1, 2], [[1, 2, 3], [1, 2], [1, 2], [1, 2], [3]], ener_low, ener_high,
         plot_type='data' if folded else 'eemo',
-        chain_file=os.path.join(posterior_dir, chain_name),
-        discard=10000, thin=10, n_draws=n_draws, seed=1,
+        chain_file=chain_file,
+        discard=discard, thin=thin, n_draws=n_draws, seed=1,
         cont_keepcomps=keep(),
         #order: combined, zone 1, zone 2, zone 3, zone 1 emission
         other_keepcomps=[all_comps, keep('pion_abs_3'), keep('pion_abs_4'), keep('pion_abs'), all_comps],
@@ -753,8 +855,7 @@ def plot_comp_ratio_MC_MAXIJ1543_broken(ener_ranges=((2, 3), (6.38, 7.13),(6.38,
                                         legend_panel=4,
                                         legend_bbox=('FeKg25Wabs', 'FeKg26p1abs'), legend_loc='lower center',
                                         xtick_base=(None, None, 0.1, 0.1, None),
-                                        figsize=(14, 7), margins=None,
-                                        save_dir='/run/media/parrazyte/crucial_SSD/Observ/BHLMXB/XRISM/MAXIJ1543-564/photo/pion/posterior/comp_plot_MC',
+                                        figsize=(14, 6), margins=None, save_dir='default',
                                         version=None, **kwargs):
     '''
     plot_comp_ratio_MC_MAXIJ1543 on several energy ranges, side by side on one broken x axis
@@ -775,12 +876,13 @@ def plot_comp_ratio_MC_MAXIJ1543_broken(ener_ranges=((2, 3), (6.38, 7.13),(6.38,
     xtick_base: None or one major x tick spacing (or None) per panel, see plot_comp_ratio_MC_broken. Default: 0.1 in
         the 6.59-6.75 and 6.88-7.05 panels, which the common spacing leaves with a single tick label
     figsize, margins: see plot_comp_ratio_MC_broken
-    save_dir: None, or directory (created if needed) where the figure is saved as
+    save_dir: None, 'default' (<directory of the chain>/comp_plot_MC, see the chain argument of
+        plot_comp_ratio_MC_MAXIJ1543), or directory (created if needed) where the figure is saved as
         comp_ratio_MC_<unfolded|folded>_<uniform|logu>_<log|lin>_broken_<low>-<high>_..._<low>-<high>keV
         [_stretch<f1>-<f2>-...][_<version>].pdf and .png, with the shown ranges
     version: None or a string appended to the file names
-    kwargs: other arguments of plot_comp_ratio_MC_MAXIJ1543 (n_draws, ylims, conf_level, band_alpha, lw, transi_lw,
-        transi_alternate), shared by all the panels
+    kwargs: other arguments of plot_comp_ratio_MC_MAXIJ1543 (chain, n_draws, ylims, conf_level, band_alpha, lw,
+        transi_lw, transi_alternate), shared by all the panels
 
     Returns (fig, bax, results) of plot_comp_ratio_MC_broken
 
@@ -806,6 +908,9 @@ ener_ranges=((2, 3), (6.38, 7.13), (7.5, 9)),
                                                   legend_bbox=legend_bbox, legend_loc=legend_loc, ylims=ylims,
                                                   **kwargs)
 
+    if save_dir == 'default':
+        save_dir = os.path.join(os.path.dirname(MAXIJ1543_PION_CHAINS[kwargs.get('chain', 'coarse')][0]),
+                                'comp_plot_MC')
     if save_dir is not None:
         os.makedirs(save_dir, exist_ok=True)
         stem = os.path.join(save_dir, 'comp_ratio_MC_%s_%s_%s_broken_%skeV'
@@ -816,5 +921,151 @@ ener_ranges=((2, 3), (6.38, 7.13), (7.5, 9)),
         fig.savefig(stem + '.pdf')
         fig.savefig(stem + '.png', dpi=200)
         print('plot_comp_ratio_MC_MAXIJ1543_broken: saved %s.pdf/.png' % stem)
+
+    return fig, bax, results
+
+
+#empirical (gaussian lines) model of MAXI J1543 (XRISM/Resolve obsid 902003010), chain of
+#posterior/posterior_empi_MAXIJ1543.py: 48 walkers x 177132 steps, OK verdict (except a walker tau ratio of 10.14 on
+#the S XVI velocity) with the first 5000 steps per walker discarded
+MAXIJ1543_EMPI_DIR = '/run/media/parrazyte/crucial_SSD/Observ/BHLMXB/XRISM/MAXIJ1543-564/902003010_repro/analysis_tr/sp/' \
+                     'posterior'
+MAXIJ1543_EMPI_CHAIN = 'MAXIJ1543_empi_all_free.fits'
+
+#curves of the empirical-model plots, one per zone: (label, free line norms of the chain model, color). Same zones
+#and colors as the corner plots (posterior_empi_MAXIJ1543.ZONES, ZONE_COLORS), named and colored (plasma colormap) as
+#the photoionization zones of plot_comp_ratio_MC_MAXIJ1543: zone 1 (Fe XXV He-alpha w, y, x, He-beta, Fe XXVI
+#Ly-alpha and Ly-beta, velocity p4, with the 8.29 keV pair, p54), zone 2 (broad Fe XXVI Ly-alpha, p61), zone 3
+#(S XVI Ly-alpha, p34), and the two lines at fixed energy (6.660, 6.616 keV). The frozen norms (lines set to 0 in
+#the fit) and the doublet norms linked to these follow them. The order of the curves is part of their cache key:
+#it is kept from the first caches (2026-10-31), and MAXIJ1543_EMPI_LEGEND_ORDER sorts the legend by zone
+MAXIJ1543_EMPI_CURVES = [('zone 1', (7, 10, 14, 18, 26, 33, 50, 60), colormaps['plasma'](0.05)),
+                         ('zone 3', (37,), colormaps['plasma'](0.82)),
+                         ('zone 2', (64,), colormaps['plasma'](0.55)),
+                         ('fixed energy', (70, 73), '#2e8b57')]
+#legend order of the curves, the combined one first (index 0)
+MAXIJ1543_EMPI_LEGEND_ORDER = [0, 1, 3, 2, 4]
+
+
+def plot_comp_ratio_MC_MAXIJ1543_empi(n_draws=5000, folded=True, ener_range=(6.5, 9.), ylog=False, ylims=(0., 1.),
+                                      conf_level=(0.68,0.95), band_alpha=0.3, lw=None,
+                                      transi_lw=0.5, transi_alternate=False,
+                                      legend_bbox=None, legend_loc=None, save_dir=None, version=None, ax=None,
+                                      ener_show=None):
+    '''
+    Ratio plot of the MAXI J1543 empirical model (continuum + gaussian absorption lines), with credible bands from
+    its chain (MAXIJ1543_EMPI_CHAIN, first 5000 steps per walker discarded, thin 10, seed 1): the transmission of the
+    lines of each zone (MAXIJ1543_EMPI_CURVES) and of all of them (combined, without bands), in the style of the
+    pion figures (plot_comp_ratio_MC_MAXIJ1543): best fits dashed, combined dotted black, transition lines.
+    Returns (fig, ax, results) of plot_comp_ratio_MC
+
+    Method: every curve is the full model with the norms of the lines it leaves out set to 0 (other_zeropars; the
+    continuum: all of them), and the background model nxb1 removed. TBabs stays in every curve and cancels in the
+    ratios (exactly for the unfolded curves; for the folded ones to a negligible level, the line-spread function being
+    a few eV wide and TBabs smooth on keV scales). XSPEC delcomp cannot be used: removing the gaussians of a
+    vashift(gaussian + gaussian) group leaves a vashift without additive component, which XSPEC refuses. The model
+    energies are those of the chain (the Resolve response grid, 0.5 eV): no set_ener.
+
+    folded: True (default) = curves folded through the Resolve response (plot_type 'data', plot rebinning off for
+        the session), False = unfolded model (plot_type 'eemo')
+    ener_range: (low, high) energy range in keV of the curves, one cache each (comp_ratio_MC_cache_<chain>
+        [_folded]_<low>-<high>keV.npz next to the chain). The curves cost about 0.15 s per draw and per curve (6
+        curves: the continuum, combined, the three zones and the fixed-energy lines), whatever the range: 5000 draws take about 75 min
+        per range, so wide ranges shown by parts with ener_show are cheaper than several narrow ranges
+    ener_show: None (ener_range) or (low, high) inside ener_range: x range of the plot
+    ylog, ylims, conf_level, band_alpha, lw, transi_lw, transi_alternate: as plot_comp_ratio_MC_MAXIJ1543. Defaults:
+        the style of the final (v4) pion figures: linear y from 0 to 1, one 90% band (alpha 0.3), lines 1.2, transition
+        lines 0.5, all transition names on one row
+    legend_bbox, legend_loc: as plot_comp_ratio_MC_MAXIJ1543 (default None: matplotlib's automatic placement)
+    save_dir: None, or directory where the figure is saved as comp_ratio_MC_empi_<folded|unfolded>_<log|lin>
+        _<low>-<high>keV[_<version>].pdf and .png (shown range)
+    ax: None (new figure) or matplotlib axis to draw in
+    '''
+
+    ener_low, ener_high = ener_range
+    show_low, show_high = ener_range if ener_show is None else ener_show
+    legend_bbox, legend_loc = _legend_position(legend_bbox, legend_loc, show_low, show_high)
+
+    Plot.xAxis = 'keV'
+    if folded:
+        Plot.setRebin(0, 1)
+
+    all_norms = sorted(key for _, keys, _ in MAXIJ1543_EMPI_CURVES for key in keys)
+    labels, norms, colors = zip(*MAXIJ1543_EMPI_CURVES)
+
+    fig, ax, results = plot_comp_ratio_MC(
+        'model', ['model']*(len(MAXIJ1543_EMPI_CURVES)+1), ener_low, ener_high,
+        plot_type='data' if folded else 'eemo',
+        chain_file=os.path.join(MAXIJ1543_EMPI_DIR, MAXIJ1543_EMPI_CHAIN),
+        discard=5000, thin=10, n_draws=n_draws, seed=1,
+        cont_zeropars=all_norms,
+        #combined (all the lines), then one curve per zone
+        other_zeropars=[None]+[[key for key in all_norms if key not in elem] for elem in norms],
+        drop_models=['nxb1'],
+        combined_index=0, other_addcomps_type='abs',
+        other_addcomps_labels=['combined', *labels], other_addcomps_colors=['black', *colors],
+        other_addcomps_ls=[':']+['--']*len(MAXIJ1543_EMPI_CURVES),
+        ylabel_prefix='folded' if folded else 'unfolded', ylog=ylog, ax=ax, ener_show=(show_low, show_high),
+        conf_level=conf_level, band_alpha=band_alpha, other_addcomps_lw=lw, transi_lw=transi_lw,
+        manual_bbox=False if legend_bbox is None else legend_bbox, legend_loc=legend_loc,
+        transi_alternate=transi_alternate, ylims=ylims, legend_order=MAXIJ1543_EMPI_LEGEND_ORDER,
+        draws_cache=os.path.join(MAXIJ1543_EMPI_DIR, 'comp_ratio_MC_cache_%s%s_%g-%gkeV.npz'
+                                 % (MAXIJ1543_EMPI_CHAIN.replace('.fits', ''), '_folded' if folded else '',
+                                    ener_low, ener_high)))
+
+    if save_dir is not None:
+        os.makedirs(save_dir, exist_ok=True)
+        stem = os.path.join(save_dir, 'comp_ratio_MC_empi_%s_%s_%g-%gkeV' % ('folded' if folded else 'unfolded',
+                                                                            'log' if ylog else 'lin', show_low, show_high)
+                            + ('' if version is None else '_' + version))
+        fig.savefig(stem + '.pdf')
+        fig.savefig(stem + '.png', dpi=200)
+        print('plot_comp_ratio_MC_MAXIJ1543_empi: saved %s.pdf/.png' % stem)
+
+    return fig, ax, results
+
+
+def plot_comp_ratio_MC_MAXIJ1543_empi_broken(ener_ranges=((2.5, 2.75), (6.5, 9.), (6.5, 9.), (6.5, 9.)),
+                                             ener_ranges_show=((2.575, 2.675), (6.59, 6.75), (6.88, 7.05), (7.7, 8.8)),
+                                             axis_stretch=(1, 3, 3, 1), folded=True, legend_panel=3,
+                                             legend_bbox=('FeKg25Wabs', 'FeKg26p1abs'), legend_loc='lower center',
+                                             xtick_base=(None, 0.1, 0.1, None), figsize=(14, 6), margins=None,
+                                             save_dir=os.path.join(MAXIJ1543_EMPI_DIR, 'comp_plot_MC'), version=None,
+                                             **kwargs):
+    '''
+    plot_comp_ratio_MC_MAXIJ1543_empi on several energy ranges, side by side on one broken x axis, as the pion figure
+    (plot_comp_ratio_MC_MAXIJ1543_broken): S XVI, Fe XXV He-alpha with the two fixed-energy lines, Fe XXVI Ly-alpha,
+    and Fe XXV He-beta to Fe XXVI Ly-beta. The 6.38-6.46 keV panel of the pion figure (Fe K-alpha emission) is left out:
+    the empirical model has no line there. The three Fe K panels show parts of one cached range (6.5-9 keV), so only
+    two ranges are computed (about 75 min each for 5000 draws).
+
+    Arguments as plot_comp_ratio_MC_MAXIJ1543_broken; kwargs: other arguments of plot_comp_ratio_MC_MAXIJ1543_empi
+    (n_draws, ylog, ylims, conf_level, band_alpha, lw, transi_lw, transi_alternate), shared by all the panels.
+    save_dir: None, or directory where the figure is saved as comp_ratio_MC_empi_<folded|unfolded>_<log|lin>_broken
+        _<low>-<high>_..._<low>-<high>keV[_stretch<f1>-...][_<version>].pdf and .png (shown ranges)
+    Returns (fig, bax, results) of plot_comp_ratio_MC_broken
+    '''
+
+    def panel(ener_low, ener_high, ax, **panel_args):
+        return plot_comp_ratio_MC_MAXIJ1543_empi(ener_range=(ener_low, ener_high), ax=ax, **panel_args)
+
+    ranges_show = ener_ranges if ener_ranges_show is None else ener_ranges_show
+
+    fig, bax, results = plot_comp_ratio_MC_broken(ener_ranges, ener_ranges_show=ener_ranges_show,
+                                                  axis_stretch=axis_stretch, legend_panel=legend_panel,
+                                                  xtick_base=xtick_base, figsize=figsize, margins=margins,
+                                                  panel_func=panel, folded=folded, legend_bbox=legend_bbox,
+                                                  legend_loc=legend_loc, **kwargs)
+
+    if save_dir is not None:
+        os.makedirs(save_dir, exist_ok=True)
+        stem = os.path.join(save_dir, 'comp_ratio_MC_empi_%s_%s_broken_%skeV'
+                            % ('folded' if folded else 'unfolded', 'log' if kwargs.get('ylog', False) else 'lin',
+                               '_'.join('%g-%g' % tuple(elem) for elem in ranges_show))
+                            + ('' if axis_stretch is None else '_stretch' + '-'.join('%g' % elem for elem in axis_stretch))
+                            + ('' if version is None else '_' + version))
+        fig.savefig(stem + '.pdf')
+        fig.savefig(stem + '.png', dpi=200)
+        print('plot_comp_ratio_MC_MAXIJ1543_empi_broken: saved %s.pdf/.png' % stem)
 
     return fig, bax, results

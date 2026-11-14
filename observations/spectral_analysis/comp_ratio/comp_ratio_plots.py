@@ -58,7 +58,14 @@ def _sum_addcomps(comp_ids, x_sel, desc):
     '''
     Sum of the additive components comp_ids (xspec numbering, from 1) of the last Plot, restricted to x_sel
     With a single additive component xspec has no addcomp array (nAddComps is 0): component 1 is then the model
+    comp_ids = 'model': the total model of the last Plot (no additive component needed, so Plot.add can be off)
     '''
+
+    if isinstance(comp_ids, str):
+        if comp_ids != 'model':
+            raise ValueError('plot_comp_ratio: additive components must be a list of numbers or "model", not %s'
+                             % comp_ids)
+        return np.array(Plot.model(1))[x_sel]
 
     if Plot.nAddComps() == 0 and list(comp_ids) == [1]:
         return np.array(Plot.model(1))[x_sel]
@@ -74,7 +81,7 @@ def _plot_ratios(x_plot, other_addcomps_ratio, x_axis_unit, ener_low, ener_high,
                  other_addcomps_labels, other_addcomps_colors, figsize, other_addcomps_type,
                  other_addcomps_alpha, other_addcomps_ls, plot_transi, minor_locator, ylabel_prefix,
                  manual_bbox, ylog, ax, plot_transi_kwargs, bands=None, band_alpha=None, other_addcomps_lw=None,
-                 transi_lw=None, legend_loc=None, transi_alternate=True):
+                 transi_lw=None, legend_loc=None, transi_alternate=True, legend_order=None):
     '''
     Plotting part of plot_comp_ratio (and of comp_ratio_plot_MC.plot_comp_ratio_MC). The style arguments are
     those of plot_comp_ratio.
@@ -85,6 +92,7 @@ def _plot_ratios(x_plot, other_addcomps_ratio, x_axis_unit, ener_low, ener_high,
         confidence level, drawn in the color of the component's line with the matching band_alpha
     band_alpha: list of alpha values, one per element of each bands list
     other_addcomps_lw, transi_lw, legend_loc, transi_alternate: as for plot_comp_ratio
+    legend_order: None (drawing order) or indices of the components in the order of their legend entries
 
     Returns (fig, ax)
     '''
@@ -116,6 +124,7 @@ def _plot_ratios(x_plot, other_addcomps_ratio, x_axis_unit, ener_low, ener_high,
     ax_comp.set_xlabel('Energy (' + x_axis_unit + ')')
     ax_comp.set_ylabel(ylabel_prefix + (' ' if ylabel_prefix != '' else '') + 'ratio to continuum')
 
+    lines = []
     for elem_ratio, elem_color, elem_label, elem_type, elem_alpha, elem_ls, elem_lw, elem_bands in \
             zip(other_addcomps_ratio, other_addcomps_colors_use, other_addcomps_labels_use, other_addcomps_type_use,
                 other_addcomps_alpha_use, other_addcomps_ls_use, other_addcomps_lw_use, bands):
@@ -125,6 +134,7 @@ def _plot_ratios(x_plot, other_addcomps_ratio, x_axis_unit, ener_low, ener_high,
                             [] if elem_ratio is None else ((1 if elem_type == 'em' else 0)+elem_ratio),
                             color=elem_color, label=elem_label, lw=0 if elem_ratio is None else elem_lw,
                             alpha=elem_alpha, ls=elem_ls)[0]
+        lines.append(line)
 
         if elem_ratio is not None and elem_bands is not None:
             for (band_low, band_high), elem_band_alpha in zip(elem_bands, band_alpha):
@@ -153,12 +163,18 @@ def _plot_ratios(x_plot, other_addcomps_ratio, x_axis_unit, ener_low, ener_high,
     if ax is None:
         fig.tight_layout()
 
+    #legend entries: matplotlib's (drawing order), or the labeled components in legend_order
+    legend_kwargs = {} if legend_order is None else \
+        dict(handles=[lines[i] for i in legend_order if other_addcomps_labels_use[i]
+                      and not str(other_addcomps_labels_use[i]).startswith('_')])
+
     if manual_bbox is not False:
-        ax_comp.legend(loc='upper left' if legend_loc is None else legend_loc, bbox_to_anchor=manual_bbox)
+        ax_comp.legend(loc='upper left' if legend_loc is None else legend_loc, bbox_to_anchor=manual_bbox,
+                       **legend_kwargs)
     elif legend_loc is not None:
-        ax_comp.legend(loc=legend_loc)
+        ax_comp.legend(loc=legend_loc, **legend_kwargs)
     else:
-        ax_comp.legend()
+        ax_comp.legend(**legend_kwargs)
 
     return fig, ax_comp
 

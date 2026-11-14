@@ -1,3 +1,8 @@
+#Assisted by Claude Code, model Opus 5.5 (claude-opus-5-5),
+# 2026-10-30: single-path gti= fix in the extract_* wrappers,
+# phase-resolved products section at the end of the file,
+# HEASoft-version-dependent grade syntax in xsel_util (heasoft_version, xsel_grade_str)
+# with a grade check of the spectra.
 
 # general imports
 import os, sys
@@ -114,6 +119,53 @@ def set_var(spawn,heasoft_init_alias='heainit',caldb_init_alias='heainit'):
 
     if caldb_init_alias is not None:
         spawn.sendline(caldb_init_alias)
+
+def heasoft_version(spawn):
+
+    '''
+    HEASoft version of the environment of a bash spawn (after heainit), as a tuple of ints, e.g. (6,37,1)
+
+    read from fversion (e.g. "02Sep2026_V6.37.1"), or from the heasoft-X.Y.Z directory of $HEADAS if fversion
+    is unavailable. Returns None if neither works.
+    '''
+
+    spawn.sendline('echo LV_HEAVER $(fversion 2>/dev/null) $HEADAS')
+    code=spawn.expect([r'LV_HEAVER[^\r\n]*?(?:_V|heasoft-)(\d+)\.(\d+)(?:\.(\d+))?',pexpect.TIMEOUT],timeout=30)
+    if code!=0:
+        return None
+    return tuple(int(elem) for elem in spawn.match.groups() if elem is not None)
+
+def xsel_grade_str(grade_str,hea_version):
+
+    '''
+    Grade string to give to xselect's "filter GRADE" depending on the HEASoft version
+
+    With HEASoft 6.37.1 (extractor v6.21), "filter GRADE 0:1" (and "0,1") keeps grade 0 only for Resolve
+    (DSVAL1='0:0', 584156 instead of 612829 counts on 902003010), while "0-1" keeps grades 0 and 1 and gives exactly
+    the counts of the extractor v6.20 spectrum made with "0:1" (checked by Claude on 2026-10-30).
+    Rule: HEASoft >=6.37: ranges written with '-'; <=6.36 (and unknown version): grade_str kept as given.
+    Only 6.37.1 was tested among the >=6.37 versions, and only on Resolve.
+    '''
+
+    if grade_str is None:
+        return None
+
+    if hea_version is None:
+        print('HEASoft version not determined: xselect grade selection kept as given ("'+grade_str+
+              '"). With HEASoft >=6.37 "a:b" keeps only grade a: check DSVAL in the product headers.')
+        return grade_str
+
+    version_str='.'.join(str(elem) for elem in hea_version)
+
+    if hea_version>=(6,37):
+        grade_str_use=grade_str.replace(':','-')
+        print('HEASoft '+version_str+' (>=6.37): xselect grade selection written with "-" for ranges: GRADE '+
+              grade_str_use+' (from "'+grade_str+'"), since "a:b" keeps only grade a in this version')
+    else:
+        grade_str_use=grade_str
+        print('HEASoft '+version_str+' (<=6.36): xselect grade selection kept as given: GRADE '+grade_str_use)
+
+    return grade_str_use
 
 #bruteforcing is easier
 coord_pixel_conv_dict={
@@ -2246,6 +2298,9 @@ A1: For Heasoft ver. 6.34, you need to execute the save command between "pixel s
     else:
         spawn_use=spawn
 
+    #the grade syntax depends on the HEASoft version (see xsel_grade_str); read in the shell, before xselect
+    grade_str_use=None if grade_str is None else xsel_grade_str(grade_str,heasoft_version(spawn_use))
+
     spawn_use.sendline('xselect')
     spawn_use.expect('XSELECT')
 
@@ -2284,8 +2339,8 @@ A1: For Heasoft ver. 6.34, you need to execute the save command between "pixel s
     if e_low is not None and e_high is not None:
         spawn_use.sendline('filter pha_cutoff ' + pha_low + ' ' + pha_high)
 
-    if grade_str is not None:
-        spawn_use.sendline('filter GRADE '+grade_str)
+    if grade_str_use is not None:
+        spawn_use.sendline('filter GRADE '+grade_str_use)
 
     if region_str is not None or (not xtd_mode and remove_cal_pxl_resolve):
         if xtd_mode:
@@ -2382,6 +2437,23 @@ A1: For Heasoft ver. 6.34, you need to execute the save command between "pixel s
     if not os.path.isfile(os.path.join(directory, save_path)):
         print('Issue with file check or file creation')
         breakpoint()
+
+    if mode=='spectrum' and grade_str is not None:
+        #checking that the grade selection written in the product is the one requested
+        with fits.open(os.path.join(directory, save_path)) as hdul_check:
+            sp_head=hdul_check[1].header
+            grade_keys=[key for key in sp_head if key.startswith('DSTYP') and sp_head[key] in ['ITYPE','GRADE']]
+            def grade_set(g_str):
+                out=set()
+                for elem in g_str.replace('-',':').split(','):
+                    lims=elem.split(':')
+                    out|=set(range(int(lims[0]),int(lims[-1])+1))
+                return out
+            for key in grade_keys:
+                dsval=sp_head[key.replace('DSTYP','DSVAL')]
+                if grade_set(dsval)!=grade_set(grade_str):
+                    print('WARNING: requested grades "'+grade_str+'" but the product has '+sp_head[key]+'='+
+                          dsval+' in '+save_path)
 
     if mode=='event':
 
@@ -3189,8 +3261,8 @@ def extract_lc(directory='auto_repro', anal_dir_suffix='',lc_subdir='lc',
                                if elem.endswith('.gti')]
                 gti_str_arr=[elem[elem.rfind('_gti_'):].split('.')[0] for elem in gti_files_arr]
             else:
-                gti_files_arr=gti
-                gti_str_arr='_'+gti.split('/')[-1]
+                gti_files_arr=[gti]
+                gti_str_arr=['_'+gti.split('/')[-1].split('.')[0]]
 
         for elem_gti_str,elem_gti_file in zip(gti_str_arr,gti_files_arr):
             for elem_evt in resolve_files + xtend_files:
@@ -3426,8 +3498,8 @@ def extract_sp(directory='auto_repro', anal_dir_suffix='',sp_subdir='sp',
                                if elem.endswith('.gti')]
                 gti_str_arr=[elem[elem.rfind('_gti_'):].split('.')[0] for elem in gti_files_arr]
             else:
-                gti_files_arr=gti
-                gti_str_arr='_'+gti.split('/')[-1]
+                gti_files_arr=[gti]
+                gti_str_arr=['_'+gti.split('/')[-1].split('.')[0]]
 
         for elem_gti_str,elem_gti_file in zip(gti_str_arr,gti_files_arr):
 
@@ -3804,8 +3876,8 @@ def extract_rmf(directory='auto_repro',instru='all',rmf_subdir='sp',
                                if elem.endswith('.gti')]
                 gti_str_arr=[elem[elem.rfind('_gti_'):].split('.')[0] for elem in gti_files_arr]
             else:
-                gti_files_arr=gti
-                gti_str_arr='_'+gti.split('/')[-1]
+                gti_files_arr=[gti]
+                gti_str_arr=['_'+gti.split('/')[-1].split('.')[0]]
 
         for elem_gti_str,elem_gti_file in zip(gti_str_arr,gti_files_arr):
 
@@ -4264,8 +4336,8 @@ def extract_arf(directory='auto_repro',anal_dir_suffix='',on_axis_check=None,arf
                                if elem.endswith('.gti')]
                 gti_str_arr=[elem[elem.rfind('_gti_'):].split('.')[0] for elem in gti_files_arr]
             else:
-                gti_files_arr=gti
-                gti_str_arr='_'+gti.split('/')[-1]
+                gti_files_arr=[gti]
+                gti_str_arr=['_'+gti.split('/')[-1].split('.')[0]]
 
         for elem_gti_str,elem_gti_file in zip(gti_str_arr,gti_files_arr):
 
@@ -4741,8 +4813,8 @@ def extract_rsp(directory='auto_repro',rsp_subdir='sp', anal_dir_suffix='',
                            if elem.endswith('.gti')]
             gti_str_arr=[elem[elem.rfind('_gti_'):].split('.')[0] for elem in gti_files_arr]
         else:
-            gti_files_arr=gti
-            gti_str_arr='_'+gti.split('/')[-1]
+            gti_files_arr=[gti]
+            gti_str_arr=['_'+gti.split('/')[-1].split('.')[0]]
 
     for elem_gti_str,elem_gti_file in zip(gti_str_arr,gti_files_arr):
 
@@ -5502,3 +5574,491 @@ def arf_compa_plots(dir='./', arf_num_list=[], arf_denom_list=[], label_list=[],
 
     if save:
         plt.savefig('arf_ratio_CALDB11_12_rsp.pdf')
+
+
+'''
+#### Phase-resolved Resolve products (line variability searches)
+
+Written by Claude Code (Opus 5.5) on 2026-10-30, for observations/spectral_analysis/line_var.
+Everything here works on event lists in memory: the pixel/grade selection is the same as extract_sp (see
+load_rsl_events for the bit-exact check), the time slicing is done in numpy (phase_bin_spectra), and xselect is only
+used to verify the slicing (verify_phase_extraction) and for final products of candidate periods.
+
+Conventions:
+    -phases are computed from t_ref (default: start of the first GTI) as x=(t-t_ref)/period,
+     bin k of n_bins contains frac(x) in [k/n_bins,(k+1)/n_bins)
+    -gti arrays are (n,2) numpy arrays of [START,STOP] in mission time
+    -channels are Resolve PI channels (0.5 eV, 60000 channels)
+'''
+
+def rsl_branch_filter_str(evt_path,pixel_str_rsl='branch_filter'):
+
+    '''
+    Returns the pixel string used by extract_sp for a given resolve event file, in the '-(A,B,..)' or 'A:B,..' form
+
+    if pixel_str_rsl starts with branch_filter, reads <evt>_<pixel_str_rsl>.txt as in extract_sp
+    '''
+
+    if not pixel_str_rsl.startswith('branch_filter'):
+        return pixel_str_rsl
+
+    with open(evt_path.replace('.evt','_'+pixel_str_rsl+'.txt')) as branch_f:
+        branch_lines=branch_f.readlines()
+    branch_filter_line=[elem for elem in branch_lines if not elem.startswith('#')][0]
+
+    return '-('+branch_filter_line[1:-2]+')'
+
+def load_rsl_events(evt_path,pixel_str_rsl='branch_filter',grade_str_rsl='0:1',
+                    remove_cal_pxl_resolve=True,
+                    pi_range=None):
+
+    '''
+    Loads a resolve event list with the same pixel and grade selection as extract_sp
+
+    pixel_str_rsl/grade_str_rsl/remove_cal_pxl_resolve: as in extract_sp
+    pi_range: optional [low,high[ PI channel range to keep (the full range is kept by default)
+
+    returns a dict with:
+        time,pi: the selected events
+        gti: (n,2) array of the GTIs of the EVENTS file
+        pixels: the list of pixels kept
+        header: TSTART, TSTOP, MJDREFI, MJDREFF, TIMESYS, RA_OBJ, DEC_OBJ, OBJECT, EXPOSURE
+
+    Verification against xselect (2026-10-30, Claude Code):
+        on 902003010_repro/analysis_tr/xa902003010rsl_p0px1000_cl_RTS.evt with the default arguments
+        (branch filter file excluding pixels 23,27,30, plus the calibration pixel 12, grades 0:1 i.e. ITYPE 0-1),
+        np.bincount of the selected PI reproduces the COUNTS column of the xselect spectrum
+        sp/xa902003010rsl_p0px1000_cl_RTS_pixel_branch_filter_grade_0to1_sp.ds in all 60000 channels
+        (612829 counts, 0 channel differs). All events of the file are inside its GTI extension, and the spectrum
+        GTI and EXPOSURE (74496.0085 s) are identical to the GTI extension of the event file.
+        The time slicing is verified separately (verify_phase_extraction).
+    '''
+
+    with fits.open(evt_path,memmap=True) as hdul:
+        evt_data=hdul['EVENTS'].data
+        evt_header=hdul['EVENTS'].header
+
+        pixel_ok=rsl_pixel_manip(rsl_branch_filter_str(evt_path,pixel_str_rsl) if pixel_str_rsl not in [None,'all']
+                                 else pixel_str_rsl,
+                                 remove_cal_pxl_resolve=remove_cal_pxl_resolve,mode='pix_list')
+
+        mask=np.isin(evt_data['PIXEL'],pixel_ok)
+
+        if grade_str_rsl is not None:
+            grade_ok=ravel_ragged([[int(elem)] if ':' not in elem else
+                                   np.arange(int(elem.split(':')[0]),int(elem.split(':')[1])+1)
+                                   for elem in grade_str_rsl.split(',')])
+            mask&=np.isin(evt_data['ITYPE'],grade_ok)
+
+        if pi_range is not None:
+            mask&=(evt_data['PI']>=pi_range[0]) & (evt_data['PI']<pi_range[1])
+
+        out_dict={'time':np.array(evt_data['TIME'][mask],dtype=np.float64),
+                  'pi':np.array(evt_data['PI'][mask],dtype=np.int64),
+                  'gti':np.array([hdul['GTI'].data['START'],hdul['GTI'].data['STOP']],dtype=np.float64).T,
+                  'pixels':[int(elem) for elem in pixel_ok],
+                  'header':{elem:evt_header.get(elem) for elem in ['TSTART','TSTOP','MJDREFI','MJDREFF','TIMESYS',
+                                                                   'RA_OBJ','DEC_OBJ','OBJECT','EXPOSURE']}}
+
+    return out_dict
+
+def phase_gtis(gti,period,n_bins=4,t_ref=None,mode='fold'):
+
+    '''
+    Splits a GTI set into n_bins GTI sets
+
+    mode:
+        -fold: bin k gathers every time with frac((t-t_ref)/period) in [k/n_bins,(k+1)/n_bins), intersected with gti
+        -contiguous: n_bins consecutive slices of equal exposure (period is ignored)
+
+    t_ref defaults to the start of the first GTI
+
+    returns a list of n_bins (n_k,2) arrays
+    '''
+
+    gti=np.asarray(gti,dtype=np.float64)
+    t_ref_use=gti[0][0] if t_ref is None else t_ref
+
+    if mode=='contiguous':
+        expo_cum=np.concatenate([[0.],np.cumsum(gti[:,1]-gti[:,0])])
+        targets=expo_cum[-1]*np.arange(n_bins+1)/n_bins
+        #converting the exposure targets to times inside the gtis
+        i_gti=np.clip(np.searchsorted(expo_cum,targets,side='right')-1,0,len(gti)-1)
+        t_cuts=gti[i_gti,0]+(targets-expo_cum[i_gti])
+        t_cuts[-1]=gti[-1][1]
+
+        gti_list=[]
+        for i_bin in range(n_bins):
+            lo,hi=t_cuts[i_bin],t_cuts[i_bin+1]
+            sub=np.array([[max(a,lo),min(b,hi)] for a,b in gti if min(b,hi)>max(a,lo)])
+            gti_list+=[sub.reshape(-1,2)]
+        return gti_list
+
+    gti_list=[[] for i in range(n_bins)]
+    for a,b in gti:
+        xa=(a-t_ref_use)/period
+        xb=(b-t_ref_use)/period
+        cycles=np.arange(np.floor(xa),np.floor(xb)+1)
+        for i_bin in range(n_bins):
+            lo=np.maximum(cycles+i_bin/n_bins,xa)
+            hi=np.minimum(cycles+(i_bin+1)/n_bins,xb)
+            ok=hi>lo
+            gti_list[i_bin]+=[np.array([t_ref_use+lo[ok]*period,t_ref_use+hi[ok]*period]).T]
+
+    return [np.concatenate(elem).reshape(-1,2) for elem in gti_list]
+
+def phase_exposure(gti,periods,n_bins=4,t_ref=None):
+
+    '''
+    Exposure of each phase bin, computed analytically (no GTI list is built), vectorized over periods
+
+    For one phase bin [p0,p0+w[ (w=1/n_bins), the time spent in the bin between phase 0 and x=(t-t_ref)/period is
+    period*G(x), with G(x)=floor(x)*w+clip(frac(x)-p0,0,w), so the exposure is the sum over gtis of
+    period*(G(x_stop)-G(x_start))
+
+    returns an array of shape (len(periods),n_bins) (or (n_bins,) for a scalar period)
+    '''
+
+    gti=np.asarray(gti,dtype=np.float64)
+    t_ref_use=gti[0][0] if t_ref is None else t_ref
+    periods_arr=np.atleast_1d(np.asarray(periods,dtype=np.float64))
+
+    w=1./n_bins
+    p0=np.arange(n_bins)*w
+
+    #shapes: (n_period,n_gti,1)
+    xa=((gti[:,0]-t_ref_use)[None,:]/periods_arr[:,None])[:,:,None]
+    xb=((gti[:,1]-t_ref_use)[None,:]/periods_arr[:,None])[:,:,None]
+
+    def G(x):
+        return np.floor(x)*w+np.clip(x-np.floor(x)-p0[None,None,:],0,w)
+
+    expo=periods_arr[:,None]*(G(xb)-G(xa)).sum(1)
+
+    return expo[0] if np.ndim(periods)==0 else expo
+
+def phase_bin_index(times,period,n_bins=4,t_ref=None,mode='fold',gti=None):
+
+    '''
+    Phase bin of each event (same convention as phase_gtis)
+
+    for mode='contiguous', gti is required (equal exposure slices)
+    '''
+
+    if mode=='contiguous':
+        gti_list=phase_gtis(gti,period,n_bins,t_ref,mode='contiguous')
+        cuts=np.array([elem[0][0] for elem in gti_list[1:]])
+        return np.searchsorted(cuts,times,side='right')
+
+    #same default as phase_gtis when the gtis are given
+    if t_ref is None:
+        t_ref_use=np.asarray(gti)[0][0] if gti is not None else times.min()
+    else:
+        t_ref_use=t_ref
+    x=(times-t_ref_use)/period
+    return np.minimum(((x-np.floor(x))*n_bins).astype(np.int64),n_bins-1)
+
+def phase_bin_spectra(times,pi,gti,period,n_bins=4,t_ref=None,mode='fold',chan_range=(0,60000)):
+
+    '''
+    Phase-resolved spectra from an event list in memory (see load_rsl_events)
+
+    chan_range: [low,high[ PI channels kept in the output (the full 60000 channels by default, needed to write PHA
+                files for XSPEC; restricted ranges are enough for the numpy statistics)
+
+    returns counts (n_bins,n_chan) int64 and exposure (n_bins,)
+
+    t_ref defaults to the start of the first GTI, as in phase_gtis and phase_exposure.
+
+    Verification of the time slicing against xselect (2026-10-30, Claude Code, verify_phase_extraction, report in
+    902003010_repro/analysis_tr/line_var/verif/verify_phase_extraction.json):
+        events of xa902003010rsl_p0px1000_cl_RTS.evt selected with load_rsl_events (branch filter pixels, grades
+        0-1), periods 5 s, 5760 s and 30000 s, n_bins=4, t_ref = start of the first GTI. For each of the 12 phase
+        bins, the phase GTIs (phase_gtis, up to 14905 rows) were written with write_gti_fits and the spectrum
+        extracted with xsel_util ("filter time file", HEASoft 6.37.1, extractor v6.21):
+            -COUNTS identical in all 60000 channels for all 12 spectra (e.g. 153181, 177658, 214605 counts)
+            -EXPOSURE identical to phase_exposure within 5e-16 (relative)
+        Boundary convention: xselect keeps events at both START and STOP of a GTI ([START,STOP]), the numpy
+        slicing uses [START,STOP[. Only an event falling exactly on a phase boundary could differ (none in the 12
+        cases; the event times are not quantised on the phase grid).
+        Note: with HEASoft 6.37.1 the grade filter must be written "0-1" in xselect; "0:1" keeps grade 0 only
+        (see verify_phase_extraction).
+    Internal checks (same date): the bins always sum to the xselect averaged spectrum, and the analytic exposures
+    equal the phase GTI lengths (max difference 1e-7 s at P=57.3 s).
+    '''
+
+    gti=np.asarray(gti,dtype=np.float64)
+    t_ref_use=gti[0][0] if t_ref is None else t_ref
+
+    n_chan=chan_range[1]-chan_range[0]
+    mask=(pi>=chan_range[0]) & (pi<chan_range[1])
+    i_bin=phase_bin_index(times[mask],period,n_bins,t_ref_use,mode=mode,gti=gti)
+
+    counts=np.bincount(i_bin*n_chan+(pi[mask]-chan_range[0]),minlength=n_bins*n_chan).reshape(n_bins,n_chan)
+
+    if mode=='contiguous':
+        expo=np.array([np.sum(elem[:,1]-elem[:,0]) for elem in phase_gtis(gti,period,n_bins,t_ref_use,mode)])
+    else:
+        expo=phase_exposure(gti,period,n_bins,t_ref_use)
+
+    return counts,expo
+
+def write_gti_fits(gti_arr,out_path,template_evt):
+
+    '''
+    Writes a gti array in an OGIP GTI file usable with xselect's "filter time file",
+    copying the time keywords of the GTI extension of template_evt
+    '''
+
+    with fits.open(template_evt,memmap=True) as hdul:
+        template_header=hdul['GTI'].header.copy()
+
+    cols=[fits.Column(name='START',format='D',unit='s',array=gti_arr[:,0]),
+          fits.Column(name='STOP',format='D',unit='s',array=gti_arr[:,1])]
+    gti_hdu=fits.BinTableHDU.from_columns(cols,name='GTI')
+
+    for key in ['TELESCOP','INSTRUME','MJDREFI','MJDREFF','TIMESYS','TIMEUNIT','TIMEREF','TASSIGN','CLOCKAPP',
+                'HDUCLASS','HDUCLAS1','HDUCLAS2']:
+        if key in template_header:
+            gti_hdu.header[key]=template_header[key]
+
+    gti_hdu.header['TSTART']=gti_arr[0][0] if len(gti_arr)>0 else 0.
+    gti_hdu.header['TSTOP']=gti_arr[-1][1] if len(gti_arr)>0 else 0.
+    gti_hdu.header['ONTIME']=np.sum(gti_arr[:,1]-gti_arr[:,0])
+
+    fits.HDUList([fits.PrimaryHDU(),gti_hdu]).writeto(out_path,overwrite=True)
+
+def write_phase_pha(counts,exposure,template_pha,out_path,gti_arr=None,header_update=None):
+
+    '''
+    Writes a phase-bin spectrum by copying an xselect spectrum (template_pha) and replacing its counts and exposure
+
+    counts must cover all the channels of the template (60000 for resolve)
+    gti_arr: if not None, replaces the GTI extension
+    header_update: dict of keywords added to the SPECTRUM header (e.g. the period and phase bin)
+    '''
+
+    with fits.open(template_pha) as hdul:
+
+        if len(counts)!=len(hdul['SPECTRUM'].data):
+            raise ValueError('counts has %d channels, the template has %d'%(len(counts),len(hdul['SPECTRUM'].data)))
+
+        hdul['SPECTRUM'].data['COUNTS']=np.asarray(counts,dtype=hdul['SPECTRUM'].data['COUNTS'].dtype)
+        hdul['SPECTRUM'].header['EXPOSURE']=float(exposure)
+
+        if gti_arr is not None and 'GTI' in hdul:
+            gti_hdu=fits.BinTableHDU.from_columns(
+                [fits.Column(name='START',format='D',unit='s',array=gti_arr[:,0]),
+                 fits.Column(name='STOP',format='D',unit='s',array=gti_arr[:,1])],
+                header=hdul['GTI'].header,name='GTI')
+            hdul['GTI']=gti_hdu
+            hdul['SPECTRUM'].header['TSTART']=gti_arr[0][0]
+            hdul['SPECTRUM'].header['TSTOP']=gti_arr[-1][1]
+
+        if header_update is not None:
+            for key,val in header_update.items():
+                hdul['SPECTRUM'].header[key]=val
+
+        hdul.writeto(out_path,overwrite=True)
+
+def verify_phase_extraction(anal_dir,evt_name='xa902003010rsl_p0px1000_cl_RTS.evt',
+                            periods=(5.,5760.,30000.),n_bins=4,t_ref=None,
+                            pixel_str_rsl='branch_filter',grade_str_rsl='0:1',
+                            out_subdir='line_var/verif',boundary_test=True,max_gti_rows=20000,
+                            heasoft_init_alias='heainit',caldb_init_alias='caldbinit'):
+
+    '''
+    Checks that phase_bin_spectra (numpy slicing) gives exactly the xselect spectra for the same phase GTIs
+
+    For each period, writes the n_bins phase GTI files (write_gti_fits), extracts the spectra with xsel_util
+    (same pixel and grade filters as extract_sp) and compares channel by channel with phase_bin_spectra, and the
+    EXPOSURE keyword with phase_exposure.
+    Periods whose phase GTI lists exceed max_gti_rows are restricted to the first GTI of the observation
+    (xselect may not handle 1e5-row GTI files), which is written in the report.
+
+    boundary_test: also extracts a spectrum for a GTI whose START and STOP are exactly event times, to find
+    whether xselect keeps events at START and at STOP (the numpy slicing uses [START,STOP[ intervals).
+    Events exactly on a phase boundary are otherwise vanishingly rare.
+
+    writes <anal_dir>/<out_subdir>/verify_phase_extraction.json and returns the report dict
+    '''
+
+    import json
+
+    evt_path=os.path.join(anal_dir,evt_name)
+    out_dir=os.path.join(anal_dir,out_subdir)
+    os.makedirs(out_dir,exist_ok=True)
+
+    evts=load_rsl_events(evt_path,pixel_str_rsl=pixel_str_rsl,grade_str_rsl=grade_str_rsl)
+    pixel_str_use=rsl_branch_filter_str(evt_path,pixel_str_rsl)
+    t_ref_use=evts['gti'][0][0] if t_ref is None else t_ref
+
+    #the HEASoft-dependent grade syntax is handled in xsel_util (xsel_grade_str)
+    grade_str_xsel=grade_str_rsl
+
+    bashproc=pexpect.spawn('/bin/bash',encoding='utf-8')
+    bashproc.logfile_read=sys.stdout
+    set_var(bashproc,heasoft_init_alias,caldb_init_alias)
+    bashproc.sendline('cd '+anal_dir)
+
+    report={'date':time.strftime('%Y-%m-%d %H:%M'),'evt':evt_path,'pixel_str':pixel_str_use,'grade':grade_str_rsl,
+            'grade_xselect':grade_str_xsel,
+            't_ref':t_ref_use,'n_bins':n_bins,'cases':[]}
+
+    for period in periods:
+
+        gti_use=evts['gti']
+        gti_list=phase_gtis(gti_use,period,n_bins,t_ref_use)
+        restricted=max(len(elem) for elem in gti_list)>max_gti_rows
+        if restricted:
+            gti_use=evts['gti'][:1]
+            gti_list=phase_gtis(gti_use,period,n_bins,t_ref_use)
+
+        in_use=np.zeros(len(evts['time']),bool)
+        for a,b in gti_use:
+            in_use|=(evts['time']>=a) & (evts['time']<b)
+
+        counts_py,expo_py=phase_bin_spectra(evts['time'][in_use],evts['pi'][in_use],gti_use,period,n_bins,t_ref_use)
+
+        for i_bin in range(n_bins):
+            gti_path=os.path.join(out_dir,'verif_P%.3f_N%d_bin%d.gti'%(period,n_bins,i_bin))
+            write_gti_fits(gti_list[i_bin],gti_path,evt_path)
+            sp_rel=os.path.join(out_subdir,'verif_P%.3f_N%d_bin%d.ds'%(period,n_bins,i_bin))
+
+            xsel_util(evt_name,sp_rel,mode='spectrum',directory=anal_dir,region_str=pixel_str_use,
+                      grade_str=grade_str_xsel,gti_file=gti_path,spawn=bashproc)
+
+            with fits.open(os.path.join(anal_dir,sp_rel)) as hdul:
+                counts_xsel=hdul['SPECTRUM'].data['COUNTS']
+                expo_xsel=hdul['SPECTRUM'].header['EXPOSURE']
+
+            report['cases']+=[{'period':period,'bin':i_bin,'restricted_to_first_gti':bool(restricted),
+                               'n_gti_rows':len(gti_list[i_bin]),
+                               'counts_python':int(counts_py[i_bin].sum()),'counts_xselect':int(counts_xsel.sum()),
+                               'max_abs_channel_diff':int(np.abs(counts_py[i_bin]-counts_xsel).max()),
+                               'n_channels_differing':int((counts_py[i_bin]!=counts_xsel).sum()),
+                               'exposure_python':float(expo_py[i_bin]),'exposure_xselect':float(expo_xsel),
+                               'exposure_rel_diff':float(abs(expo_py[i_bin]-expo_xsel)/max(expo_xsel,1e-10))}]
+
+    if boundary_test:
+        #a gti starting and stopping exactly on event times, inside the first gti
+        t_sorted=np.sort(evts['time'][(evts['time']>evts['gti'][0][0]) & (evts['time']<evts['gti'][0][1])])
+        t_start,t_stop=t_sorted[10],t_sorted[-10]
+        gti_path=os.path.join(out_dir,'verif_boundary.gti')
+        write_gti_fits(np.array([[t_start,t_stop]]),gti_path,evt_path)
+        sp_rel=os.path.join(out_subdir,'verif_boundary.ds')
+        xsel_util(evt_name,sp_rel,mode='spectrum',directory=anal_dir,region_str=pixel_str_use,
+                  grade_str=grade_str_xsel,gti_file=gti_path,spawn=bashproc)
+        with fits.open(os.path.join(anal_dir,sp_rel)) as hdul:
+            n_xsel=int(hdul['SPECTRUM'].data['COUNTS'].sum())
+        n_open=int(((evts['time']>t_start) & (evts['time']<t_stop)).sum())
+        n_at_start=int((evts['time']==t_start).sum())
+        n_at_stop=int((evts['time']==t_stop).sum())
+        report['boundary']={'t_start':t_start,'t_stop':t_stop,'n_xselect':n_xsel,'n_strictly_inside':n_open,
+                            'n_at_start':n_at_start,'n_at_stop':n_at_stop,
+                            'xselect_keeps_start':n_xsel-n_open in [n_at_start,n_at_start+n_at_stop],
+                            'xselect_keeps_stop':n_xsel-n_open in [n_at_stop,n_at_start+n_at_stop]}
+
+    bashproc.sendline('exit')
+
+    report['all_identical']=all(elem['n_channels_differing']==0 for elem in report['cases'])
+    report['max_exposure_rel_diff']=max(elem['exposure_rel_diff'] for elem in report['cases'])
+
+    with open(os.path.join(out_dir,'verify_phase_extraction.json'),'w') as f:
+        json.dump(report,f,indent=2,default=float)
+
+    return report
+
+def rsl_cal_pixel_events(uf_evt_path,gti,itype=(0,),pi_range=None):
+
+    '''
+    Calibration pixel (12) events from the unfiltered event file, restricted to the gtis of the science events
+
+    These events are not screened (no rise-time or proximity cut): they are only used to track the energy scale
+    (Mn Ka from the calibration source), not for science spectra.
+
+    itype: grades kept (Hp only by default)
+    pi_range: optional [low,high[ PI range (e.g. kev_to_PI(5.85),kev_to_PI(5.93) for Mn Ka)
+
+    returns times and pi
+    '''
+
+    with fits.open(uf_evt_path,memmap=True) as hdul:
+        evt_data=hdul['EVENTS'].data
+        mask=(evt_data['PIXEL']==12) & np.isin(evt_data['ITYPE'],itype)
+        if pi_range is not None:
+            mask&=(evt_data['PI']>=pi_range[0]) & (evt_data['PI']<pi_range[1])
+        times=np.array(evt_data['TIME'][mask],dtype=np.float64)
+        pi=np.array(evt_data['PI'][mask],dtype=np.int64)
+
+    in_gti=np.zeros(len(times),bool)
+    for a,b in np.asarray(gti):
+        in_gti|=(times>=a) & (times<b)
+
+    return times[in_gti],pi[in_gti]
+
+def read_gain_history(ghf_path,pixel=12,columns=('COR_FIT','TEMP_FIT')):
+
+    '''
+    Reads a resolve gain history file (e.g. resolve/event_uf/xa<obsid>rsl_000_pxcal.ghf.gz for the calibration
+    pixel, or ..._fe55.ghf for the filter wheel fiducials of every pixel)
+
+    returns a dict with TIME and the requested columns for the given pixel
+    '''
+
+    with fits.open(ghf_path) as hdul:
+        data=hdul[1].data
+        mask=data['PIXEL']==pixel
+        return {elem:np.array(data[elem][mask]) for elem in ('TIME',)+tuple(columns)}
+
+def satellite_los_velocity(orb_path,ra,dec,times=None):
+
+    '''
+    Projection of the satellite velocity (orbit file, ORBIT extension, inertial J2000 frame) on the source direction
+
+    returns (times,v_los) in s and km/s. v_los>0 means the satellite moves towards the source, i.e. photons are
+    observed blueshifted by a factor (1+v_los/c). If times is given, v_los is interpolated at these times.
+    '''
+
+    with fits.open(orb_path) as hdul:
+        orb=hdul['ORBIT'].data
+        t_orb=np.array(orb['TIME'],dtype=np.float64)
+        vel=np.array([orb['VX'],orb['VY'],orb['VZ']],dtype=np.float64).T
+
+    ra_r,dec_r=np.radians(ra),np.radians(dec)
+    n_src=np.array([np.cos(dec_r)*np.cos(ra_r),np.cos(dec_r)*np.sin(ra_r),np.sin(dec_r)])
+
+    order=np.argsort(t_orb)
+    v_los=(vel@n_src)[order]
+    t_orb=t_orb[order]
+
+    if times is None:
+        return t_orb,v_los
+
+    return np.asarray(times),np.interp(times,t_orb,v_los)
+
+def barycorr_events(evt_in,evt_out,orbit_path,ra,dec,refframe='ICRS',ephem='JPLEPH.430',
+                    heasoft_init_alias='heainit',caldb_init_alias='caldbinit'):
+
+    '''
+    Barycentric correction of an event file with HEASoft barycorr (TIME column and GTI extensions)
+
+    Only needed for the fastest folding periods (below ~10 s, where the curvature of the Earth's orbital delay over
+    the observation reaches 0.1 cycle).
+
+    Status on 2026-10-30: written, NOT RUN. The barycorr arguments follow the generic HEASoft help; check the XRISM
+    analysis guide for the orbit extension and ephemeris before relying on it.
+    '''
+
+    bashproc=pexpect.spawn('/bin/bash',encoding='utf-8')
+    bashproc.logfile_read=sys.stdout
+    set_var(bashproc,heasoft_init_alias,caldb_init_alias)
+
+    bashproc.sendline('barycorr infile='+evt_in+' outfile='+evt_out+' orbitfiles='+orbit_path+
+                      ' ra='+str(ra)+' dec='+str(dec)+' refframe='+refframe+' ephem='+ephem+
+                      ' orbext=ORBIT clobber=yes')
+    bashproc.sendline('echo barycorr_done')
+    bashproc.expect('barycorr_done',timeout=None)
+    bashproc.sendline('exit')
+
+    return os.path.isfile(evt_out)

@@ -54,6 +54,7 @@ from joblib import Parallel, delayed
 Created on Thu Sep  1 23:18:16 2022
 
 Data reduction Script for NICER Observations
+Author: Maxime Parra (maxime.parrastro@gmail.com)
 
 Searches for all NICER Obs type directories in the subdirectories and launches the process for each
 
@@ -110,7 +111,7 @@ ap.add_argument('-parallel',help='number of processors for parallel directories'
 
 #global choices
 ap.add_argument("-a","--action",nargs=1,help='List which action(s) to run,separated by comas',
-                default ='m,ml', type = str)
+                default ='1,gti,fs,l,g,m,ml,c', type = str)
 
 #default: fc,1,gti,fs,l,g,m,ml,c
 
